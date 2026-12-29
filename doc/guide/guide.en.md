@@ -1923,7 +1923,7 @@ explicitly enrolls the current project and accepts an existing Insights project
 ID when its observations should share that identity. `disable` stops future
 collection for the current directory. `prune` applies retention only to the
 local Insights store. For history import and browser reports, see the
-[Insights guide](insights.en.md).
+[Insights guide](insights.en.md). Choose direct sources separately in [observer setup](insights.en.md#connect-a-direct-source).
 
 ### `validate` — structural check
 

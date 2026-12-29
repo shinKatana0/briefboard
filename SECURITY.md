@@ -15,8 +15,12 @@ describe activity patterns. Protect them as you would other project reports.
 
 Only enable agent commands for repositories you trust. Check the command path,
 working directory and permissions before dispatch. An agent may send project
-data to a remote service. Review optional Codex hooks separately and remove
-those entries before removing the executable they reference.
+data to a remote service. Review each optional hook command and its target before approving it.
+A hook runs as your OS user. Install only from a persistent directory you control.
+Remove the matching hooks before uninstalling their executable. Treat hook input
+as an unverified local report. Project permissions are local controls, not access
+control against another process running as you. Read the [privacy guide](PRIVACY.md)
+before updating an old installation or sharing reports.
 
 ## Network model
 

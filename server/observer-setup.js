@@ -25,13 +25,13 @@ function observerSetup(home, platform = process.platform) {
       const hooks = JSON.parse(buffer.toString('utf8', 0, stat.size).replace(/^\uFEFF/, '')).hooks;
       if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) return 'unknown';
       function present(event, matcher) {
-        return (hooks[event] ?? []).some(group => group?.matcher === matcher &&
+        return (hooks[event] ?? []).some(group => (group?.matcher === matcher || matcher === 'startup' && group?.matcher === 'startup|resume|clear|fork') &&
           group.hooks.some(entry => {
             if (entry?.type !== 'command') return false;
             const cmd = platform === 'win32' ? entry.commandWindows : entry.command;
             return typeof cmd === 'string' && (platform === 'win32'
               ? /^[a-z]:\\[^"&|<>\r\n]*\\insights-codex-hook\.cmd$/i
-              : /^\/[^"';&|<>\r\n]*\/briefboard insights codex-hook$/).test(cmd);
+              : /^(?:\/[^"';&|<>\r\n]*\/briefboard|"\/[\p{L}\p{N}\p{M} ._:/()-]+" "\/[\p{L}\p{N}\p{M} ._:/()-]+\/bin\/briefboard-init\.mjs") insights codex-hook$/u).test(cmd);
           }));
       }
       const start = present('SessionStart', 'startup');

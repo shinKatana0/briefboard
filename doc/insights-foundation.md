@@ -8,7 +8,7 @@ uses independently recorded task and integration decisions.
 
 Collection starts disabled. In the intended checkout run
 `node tools/task.mjs insights enable`. Use `insights status` to verify the
-enrollment, local directory and collector health. `insights disable` stops new
+managed enrollment, local directory and collector health. External tools need separate permission. `insights disable` stops new
 live collection for this checkout. It keeps existing observations and the
 project identity. An in-flight write may complete during disable.
 
@@ -95,48 +95,6 @@ Missing coverage must not be interpreted as a zero metric.
 
 ## Observe local Codex sessions with optional command hooks
 
-Use an installed Codex version that supports local command hooks. From the
-project root, with the accepted BriefBoard version and your private home:
+See the [current connection instructions](guide/insights.en.md#connect-a-direct-source) for Codex, Claude Code and Kimi CLI, including project permissions, verifying incoming events, disabling collection and removing hooks. The [older Codex template](examples/insights-codex-hooks.json) illustrates the original two lifecycle entries. It omits request usage. [Upgrade old handlers](guide/insights.en.md#upgrade-existing-observers) before relying on source choices.
 
-```powershell
-briefboard insights enroll
-briefboard insights alias --name 'LŪNA'
-briefboard insights status
-```
-
-Review [the hook configuration example](examples/insights-codex-hooks.json).
-The Windows example assumes a dedicated accepted installation under
-`C:\BriefBoard\accepted`. Supply your accepted installation's absolute
-path without spaces and review it before trusting the hook.
-It forwards stdin to the adjacent BriefBoard entry and the trusted Node at
-`C:\Program Files\nodejs\node.exe`. Verify both paths against your installation.
-Add the two entries to your chosen existing local Codex hook scope without
-replacing any other entries. Review and trust this command in `/hooks` or
-the Codex desktop hook settings. BriefBoard does not install, enable or
-approve it automatically. Start the Codex session from the enrolled root.
-An optional `--alias LUNA` argument verifies that root's enrolled identity.
-Case, compatibility characters and accents normalize before the alias
-lookup. The same alias cannot be registered to a different project identity.
-
-The command hook accepts a bounded local stdin message and writes no stdout.
-It observes `SessionStart` with source `startup` and `SessionEnd` with reason
-`other`. The input working directory must match the hook process directory
-and that directory must be explicitly enrolled. A BriefBoard-managed child
-with the project marker set is skipped. Duplicate callbacks keep the first
-observation for each boundary while the record is retained. The raw
-session identity is hashed locally. Prompts, paths, transcript contents
-and other packet fields are excluded. An optional model slug in the supported
-grammar is recorded as reported by the hook. It supplies no usage or price.
-
-An observed end may represent normal close, archive or idle close and does
-not establish task, process or model success. A matched start and end measure
-the wall-clock window between hook observations, including idle time.
-Missing boundaries remain visible as incomplete measurement. The observer
-does not backfill historical provider activity.
-
-The Insights view, JSON and CSV keep direct session observations separate
-from live board and historical data. Exports omit aliases, paths and source
-IDs, and replace model identifiers with export-local labels. JSON uses an
-export-local session label to link the two observed boundaries. To stop
-collection, disable the project's enrollment or remove the two optional
-hook entries following your existing Codex trust workflow.
+The handler reads at most 64 KiB from standard input with a 1.5 second input budget. It rejects malformed or unrelated messages and does not read transcripts. It publishes only allowlisted metadata after an enrollment check. The session identifier becomes a hash. The direct hook cannot verify task success. Downloads omit paths and source identifiers. Treat them as private activity reports.

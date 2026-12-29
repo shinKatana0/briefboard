@@ -8,7 +8,7 @@ const INSIGHTS_ROUTES = new Set([
   '/api/insights/export.json',
   '/api/insights/export.csv',
 ]);
-const REPORT_DAYS = new Set(['7', '30', '90', 'all']);
+const REPORT_DAYS = new Set(['today', '7', '30', '90', 'all']);
 const PROJECT_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const MAX_REPORT_RECORDS = 5000;
 const DAY_MS = 86_400_000;
@@ -26,9 +26,10 @@ function reportOptions(url) {
   if (!REPORT_DAYS.has(days) || (projectId !== null && !PROJECT_ID.test(projectId)) ||
       (isTask && (!projectId || !TASK_ID_RE.test(taskId || '')))) return null;
   const now = Date.now();
+  const start = days === 'today' ? new Date(now).setHours(0, 0, 0, 0) : now - Number(days) * DAY_MS;
   return {
-    ...(days === 'all' ? {} : { from: new Date(now - Number(days) * DAY_MS).toISOString() }),
-    to: new Date(now).toISOString(),
+    ...(days === 'all' ? {} : { from: new Date(start).toISOString() }),
+    to: new Date(now + 1).toISOString(),
     ...(projectId ? { projectId: projectId.toLowerCase() } : {}),
     ...(taskId ? { taskId } : {}),
   };

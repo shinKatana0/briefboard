@@ -1128,6 +1128,16 @@
   .insights-controls select, .insights-inspector select { max-width: min(100%, 27em); }
   .insights-projects, .insights-inspector, .insights-coverage { margin-bottom: 14px; }
   .insights-breakdown { grid-template-columns: minmax(0, 1fr) auto; }
+  .insights-choices { margin-bottom: 14px; font-size: 13px; overflow-wrap: anywhere; }
+  .insights-choices label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  .insights-choices input { accent-color: var(--st-open); }
+  .insights-choices .storage-actions { margin: 12px 0; gap: 14px; }
+  .insights-choices summary, .insights-group summary { cursor: pointer; }
+  .insights-choices code { display: block; margin-top: 5px; font: 12px var(--mono); white-space: pre-wrap; }
+  .insights-group { margin-top: 8px; overflow-wrap: anywhere; font-size: 13px; }
+  .insights-group dl { margin-left: 10px; }
+  .insights-group dt:not(.storage-note), .insights-group dd:not(.storage-note) { margin-top: 6px; font-weight: 600; }
+  .insights-group .storage-note { margin-top: 0; }
   .insights-links { margin: 10px 0; }
   .insights-links a { color: var(--text); }
   .insights-timeline { max-height: 360px; overflow: auto; }
@@ -1227,7 +1237,7 @@
     <div class="storage-head">
       <div><h2 id="insights-heading"></h2><p class="storage-state" id="insights-status" role="status"></p></div>
       <div class="insights-controls storage-actions">
-        <label for="insights-days"><span id="insights-days-label"></span><select id="insights-days"><option value="7"></option><option value="30" selected></option><option value="90"></option><option value="all"></option></select></label>
+        <label for="insights-days"><span id="insights-days-label"></span><select id="insights-days"><option value="today"></option><option value="7"></option><option value="30" selected></option><option value="90"></option><option value="all"></option></select></label>
         <label for="insights-project"><span id="insights-project-label"></span><select id="insights-project"><option value=""></option></select></label>
         <button class="tf-btn" id="insights-refresh" type="button"></button>
       </div>
@@ -1328,7 +1338,7 @@ const I18N = {
     agent_insightsOn: "Insights is on for this project. Check Insights for recorded runs.",
     agent_insightsOff: "Insights is off for this project.",
     agent_insightsError: "Open Insights to check collection.",
-    agent_observer: "Codex Desktop and CLI observation requires separate hook approval. Claude and Kimi activity is available only for runs started here.",
+    agent_observer: "Direct observation requires separate consent and hooks for each tool. Choose sources in Insights.",
     agent_save: "Save and enable",
     agent_disable: "Disable on this board",
     agent_confirm: "Save these roles for this project and enable them here? This replaces any previous selection. Nothing runs now. Future runs may send code to a provider and incur charges.",
@@ -1523,18 +1533,58 @@ const I18N = {
     welcome_insights_hint: "See how to track coding sessions locally. Collection is optional.",
     disk_hint: "Refresh to measure folders again. Unknown sizes may change the total. Review cleanup eligibility before choosing what to remove.",
     source_live: "This project · latest board event received",
-    source_observer: "This project · latest Codex hook event received",
+    source_observer: "This project · latest direct event received",
     source_tools: "Declared tools on managed runs",
     source_empty: "No matching event in this report",
     source_location: "Local activity metadata only. Default folder: ~/.briefboard/insights-v1. Check the location with npx briefboard insights status.",
     source_disable: "Save the project ID before running npx briefboard insights disable in this project. History is kept.",
-    source_help: "For Claude Code and Kimi, start runs from the board. Direct sessions require Codex CLI or Desktop with hook support. Review and trust the commands in Codex, start a new session here, then refresh Insights.",
+    source_help: "Review each hook and approve it in the tool if prompted. Start a session in this project, then refresh Insights. A saved setting alone cannot confirm delivery.",
     observer_check: "Check ~/.codex/hooks.json",
     observer_both: "Found both BriefBoard hook entries. Trust and execution are unverified.",
     observer_partial: "Only one standard entry found. Check SessionStart and SessionEnd.",
     observer_missing: "No standard BriefBoard entries found in the default file. Check your Codex setup.",
     observer_unknown: "Could not check the default file safely. Check the hook entries in Codex.",
     observer_unavailable: "Open the local board with npx briefboard to check hooks.",
+    insights_today: "Today",
+    insights_controls: "Local activity insights · this board",
+    insights_local: "Choose what to record for the project open on this board. Your data stays on this computer. BriefBoard receives no analytics. Insights excludes prompts, replies and code.",
+    insights_board_choice: "Board tasks and managed runs",
+    insights_save: "Save choices",
+    insights_skip: "Skip",
+    insights_manage: "Set up or remove hooks · manage stored data",
+    insights_explain: "Track task changes or observe session times, models and reported token counts. Saving changes only this project’s permissions. It never installs hooks. Clear a source and save to stop recording it. History stays until removed.",
+    insights_setup: "Use a permanent BriefBoard installation. Check your tool’s file first. Install adds hooks for that tool across your profile. Remove deletes only BriefBoard hooks. Update old handlers before relying on these controls.",
+    insights_retention: "Retention across projects in days",
+    insights_delete: "To delete analytics, copy the project ID and disable collection at every location sharing that ID. Run the delete command from the project root with that ID. This is permanent.",
+    insights_control_error: "Could not verify local permissions. Refresh this board before trying again.",
+    insights_session_heading: "Session activity",
+    insights_seen: "Observed sessions",
+    insights_incomplete: "Missing start or end time",
+    insights_projects_seen: "Projects with sessions",
+    insights_byClient: "Client",
+    insights_byModel: "Model",
+    insights_byProvider: "Provider",
+    insights_byProject: "Project",
+    insights_byMode: "Execution",
+    insights_directMode: "Direct",
+    insights_managedMode: "Managed",
+    insights_observed: "Measured",
+    insights_declared: "Declared",
+    insights_typical: "Median duration",
+    insights_usage: "Measured usage",
+    insights_inputTokens: "Input tokens",
+    insights_outputTokens: "Output tokens",
+    insights_cachedInputTokens: "Cache reads",
+    insights_cacheWriteTokens: "Cache writes",
+    insights_reasoningTokens: "Reasoning tokens",
+    insights_limit: "Partial coverage. Duration spans session boundaries and can include idle time. Token categories can overlap. A reported total may cover only some requests. Usage does not show what you paid.",
+    insights_last: "Last session event received in this report",
+    insights_recent: "Recent session events",
+    insights_begin: "Started",
+    insights_finish: "Ended",
+    insights_usage_event: "Usage",
+    insights_failed_event: "Failed",
+    insights_source_limit: "Codex CLI and Desktop share a hook and may report tokens. Claude Code and Kimi report session boundaries. A client name does not identify a model provider.",
     insights_period: "Period",
     insights_days: "Last {n} days",
     insights_retained: "All retained observations",
@@ -1548,8 +1598,8 @@ const I18N = {
     insights_show: "Inspect",
     insights_loading: "Reading local observations…",
     insights_unavailable: "Local Insights is unavailable in this board session.",
-    insights_off: 'Collection is off for this project. To record future activity locally, run npx briefboard insights enroll in the project root.',
-    insights_on: "This board is enrolled for live collection.",
+    insights_off: "Collection is off for this project. You can use the board without it.",
+    insights_on: "This project has sources enabled. Check which events arrived below.",
     insights_empty: 'No matching events. Check the project, period and collection status.',
     insights_partial: "Coverage is incomplete. Counts describe recorded observations.",
     insights_sources: "Live board / historical / direct observations",
@@ -1820,7 +1870,7 @@ const I18N = {
     agent_insightsOn: "Сбор включён. Записанные запуски смотрите в Аналитике.",
     agent_insightsOff: "Сбор аналитики для проекта выключен.",
     agent_insightsError: "Проверьте состояние сбора в Аналитике.",
-    agent_observer: "Для наблюдения за Codex Desktop и CLI подтвердите хуки отдельно. Для Claude и Kimi учитываются только запуски с доски.",
+    agent_observer: "Для прямого наблюдения нужны отдельные разрешения и хуки для каждого инструмента. Выберите источники в Аналитике.",
     agent_save: "Сохранить и включить",
     agent_disable: "Отключить на этой доске",
     agent_confirm: "Сохранить роли для проекта и включить их здесь? Выбор заменит предыдущий. Сейчас ничего не запустится. Позднее агент может отправить код провайдеру, а запуск может быть платным.",
@@ -2015,18 +2065,58 @@ const I18N = {
     welcome_insights_hint: "Узнайте, как сохранять статистику сессий на компьютере. Сбор можно пропустить.",
     disk_hint: "Обновите данные, чтобы измерить папки заново. Если размер части папок неизвестен, сумма неполная. Перед очисткой проверьте, что можно удалить.",
     source_live: "Последнее событие с этой доски",
-    source_observer: "Последнее событие от хука Codex в этом проекте",
+    source_observer: "Последнее прямое событие в этом проекте",
     source_tools: "Указанные инструменты управляемых запусков",
     source_empty: "В отчёте нет подходящих событий",
     source_location: "Сохраняются только локальные метаданные активности. Папка по умолчанию — ~/.briefboard/insights-v1. Проверить путь можно командой npx briefboard insights status.",
     source_disable: "Перед отключением сохраните ID проекта. В его каталоге выполните npx briefboard insights disable. История сохранится.",
-    source_help: "Для Claude Code и Kimi запускайте работу с доски. Для отдельных сессий нужен Codex CLI или Desktop с поддержкой хуков. Проверьте команды и подтвердите доверие в Codex, начните новую сессию в этом проекте и обновите Insights.",
+    source_help: "Проверьте команды хуков и подтвердите доверие, если инструмент запросит его. Начните сессию в проекте и обновите Аналитику. Сохранённые настройки не подтверждают поступление событий.",
     observer_check: "Проверить ~/.codex/hooks.json",
     observer_both: "Найдены обе записи BriefBoard. Доверие и запуск не проверены.",
     observer_partial: "Найдена одна стандартная запись. Проверьте SessionStart и SessionEnd.",
     observer_missing: "В стандартном файле не найдены обычные записи BriefBoard. Проверьте настройки Codex.",
     observer_unknown: "Не удалось безопасно проверить файл. Проверьте хуки в Codex.",
     observer_unavailable: "Для проверки хуков откройте локальную доску командой npx briefboard.",
+    insights_today: "Сегодня",
+    insights_controls: "Локальная аналитика этой доски",
+    insights_local: "Выберите данные для проекта, открытого на этой доске. Они остаются на компьютере. BriefBoard не получает статистику. Запросы, ответы и код в аналитику не попадают.",
+    insights_board_choice: "Задачи и запуски с доски",
+    insights_save: "Сохранить выбор",
+    insights_skip: "Пропустить",
+    insights_manage: "Настройка и удаление хуков · управление данными",
+    insights_explain: "Можно записывать изменения задач или отслеживать время сессий, модели и доступные счётчики токенов. Сохранение меняет только разрешения проекта. Хуки устанавливаются отдельно. Чтобы остановить сбор, снимите отметку и сохраните выбор. История сохранится.",
+    insights_setup: "Используйте постоянную установку BriefBoard. Сначала проверьте файл настроек инструмента. Установка добавляет хуки в профиль пользователя. Удаляются только хуки BriefBoard. Сначала обновите старые обработчики, чтобы они учитывали эти разрешения.",
+    insights_retention: "Срок хранения для всех проектов в днях",
+    insights_delete: "Для удаления аналитики скопируйте ID проекта и отключите сбор во всех каталогах с этим ID. Выполните команду удаления в корне проекта, подставив ID. Удаление необратимо.",
+    insights_control_error: "Не удалось проверить разрешения. Обновите доску и попробуйте ещё раз.",
+    insights_session_heading: "Активность по сессиям",
+    insights_seen: "Учтённые сессии",
+    insights_incomplete: "Без пары отметок времени",
+    insights_projects_seen: "Проекты с сессиями",
+    insights_byClient: "Инструмент",
+    insights_byModel: "Модель",
+    insights_byProvider: "Провайдер",
+    insights_byProject: "Проект",
+    insights_byMode: "Запуск",
+    insights_directMode: "Прямой",
+    insights_managedMode: "С доски",
+    insights_observed: "Измерено",
+    insights_declared: "Указано вручную",
+    insights_typical: "Медиана длительности",
+    insights_usage: "Доступные измерения",
+    insights_inputTokens: "Входные токены",
+    insights_outputTokens: "Выходные токены",
+    insights_cachedInputTokens: "Из кеша",
+    insights_cacheWriteTokens: "Запись в кеш",
+    insights_reasoningTokens: "Токены рассуждения",
+    insights_limit: "Покрытие частичное. Время между началом и концом сессии включает возможные паузы. Категории токенов пересекаются. Итог может охватывать лишь часть запросов. По расходу токенов нельзя определить сумму оплаты.",
+    insights_last: "Последнее полученное событие сессии в выборке",
+    insights_recent: "Недавние события сессий",
+    insights_begin: "Начало",
+    insights_finish: "Завершение",
+    insights_usage_event: "Расход",
+    insights_failed_event: "Ошибка",
+    insights_source_limit: "Codex CLI и Desktop используют общий хук и могут передавать токены. Claude Code и Kimi сообщают о начале и конце сессии. По названию инструмента нельзя определить провайдера.",
     insights_period: "Период",
     insights_days: "Последние {n} дн.",
     insights_retained: "Весь сохранённый период",
@@ -2040,8 +2130,8 @@ const I18N = {
     insights_show: "Открыть",
     insights_loading: "Читаем локальные наблюдения…",
     insights_unavailable: "Локальная аналитика недоступна в этой сессии доски.",
-    insights_off: 'Сбор данных для проекта выключен. Чтобы сохранять новые события локально, выполните npx briefboard insights enroll в корне проекта.',
-    insights_on: "Для этой доски включён сбор новых наблюдений.",
+    insights_off: "Сбор данных для проекта выключен. Доска работает и без него.",
+    insights_on: "В проекте разрешён сбор данных. Ниже видно, какие события поступили.",
     insights_empty: 'Подходящих событий нет. Проверьте проект, период и состояние сбора данных.',
     insights_partial: "Покрытие неполное. Счётчики отражают записанные наблюдения.",
     insights_sources: "Новые с доски / исторические / прямые наблюдения",
@@ -2308,7 +2398,7 @@ const I18N = {
     agent_insightsOn: "このプロジェクトで収集中です。記録された実行はインサイトで確認してください。",
     agent_insightsOff: "このプロジェクトの収集は無効です。",
     agent_insightsError: "インサイトで収集状況を確認してください。",
-    agent_observer: "Codex Desktop と CLI の観測にはフックの承認が必要です。Claude と Kimi はボードから実行した場合のみ記録できます。",
+    agent_observer: "直接観測にはツールごとの許可とフックが必要です。インサイトで選択してください。",
     agent_save: "保存して有効化",
     agent_disable: "このボードで無効化",
     agent_confirm: "このプロジェクトの担当を置き換えて有効にしますか？ 今は実行しません。今後の実行ではコードが送信され、料金が発生する場合があります。",
@@ -2503,18 +2593,58 @@ const I18N = {
     welcome_insights_hint: "作業セッションをローカルに記録する方法を確認します。収集は任意です。",
     disk_hint: "更新するとフォルダーを再計測します。サイズが不明な項目があると合計は不完全です。削除できる項目を確認してから選択してください。",
     source_live: "このプロジェクトのボードの最終受信",
-    source_observer: "このプロジェクトの Codex フックの最終受信",
+    source_observer: "このプロジェクトの最新の直接イベント",
     source_tools: "管理対象の実行で指定されたツール",
     source_empty: "このレポートに該当イベントなし",
     source_location: "活動のメタデータのみをローカルに保存します。既定の場所は ~/.briefboard/insights-v1 です。npx briefboard insights status で確認できます。",
     source_disable: "プロジェクト ID を控えてから、このプロジェクトで npx briefboard insights disable を実行してください。履歴は残ります。",
-    source_help: "Claude Code と Kimi はボードから起動してください。直接のセッションはフック対応の Codex CLI または Desktop が必要です。Codex でコマンドを確認して信頼を許可し、このプロジェクトで新しいセッションを開始して Insights を更新します。",
+    source_help: "フックを確認し、求められた場合はツールで承認します。このプロジェクトでセッションを開始し、インサイトを更新してください。設定だけでは受信を確認できません。",
     observer_check: "~/.codex/hooks.json を確認",
     observer_both: "両方の BriefBoard フック項目があります。信頼状態と実行は未確認です。",
     observer_partial: "標準の項目が一つだけあります。SessionStart と SessionEnd を確認してください。",
     observer_missing: "既定のファイルに標準の BriefBoard 項目が見つかりません。Codex の設定を確認してください。",
     observer_unknown: "既定のファイルを安全に確認できませんでした。Codex のフックを確認してください。",
     observer_unavailable: "フックを確認するには npx briefboard でローカルボードを開いてください。",
+    insights_today: "今日",
+    insights_controls: "このボードのローカル分析",
+    insights_local: "このボードのプロジェクトで記録する項目を選んでください。データはこの端末に保存され、BriefBoard に送信されません。プロンプト、応答、コードは記録しません。",
+    insights_board_choice: "ボードのタスクと管理実行",
+    insights_save: "選択を保存",
+    insights_skip: "スキップ",
+    insights_manage: "フックの設定・解除とデータ管理",
+    insights_explain: "タスクの変更、セッションの時間、モデル、取得できるトークン数を記録できます。保存するとこのプロジェクトの許可のみが変わります。フックは別途設定してください。記録を止めるにはチェックを外して保存します。履歴は残ります。",
+    insights_setup: "常設の BriefBoard を使い、先にツールの設定ファイルを確認してください。インストールはユーザー設定にフックを追加し、解除は BriefBoard のフックのみを削除します。古いハンドラーは権限の設定前に更新してください。",
+    insights_retention: "全プロジェクトの保持日数",
+    insights_delete: "分析データを削除するには、プロジェクト ID を控え、同じ ID の全フォルダーで収集を停止します。ルートでその ID を指定して削除してください。元に戻せません。",
+    insights_control_error: "権限を確認できませんでした。ボードを更新してやり直してください。",
+    insights_session_heading: "セッションの状況",
+    insights_seen: "観測セッション",
+    insights_incomplete: "開始・終了のどちらかが不明",
+    insights_projects_seen: "セッションのあるプロジェクト",
+    insights_byClient: "クライアント",
+    insights_byModel: "モデル",
+    insights_byProvider: "プロバイダー",
+    insights_byProject: "プロジェクト",
+    insights_byMode: "実行方法",
+    insights_directMode: "直接",
+    insights_managedMode: "管理実行",
+    insights_observed: "実測",
+    insights_declared: "設定値",
+    insights_typical: "所要時間の中央値",
+    insights_usage: "使用量の実測値",
+    insights_inputTokens: "入力トークン",
+    insights_outputTokens: "出力トークン",
+    insights_cachedInputTokens: "キャッシュ読み取り",
+    insights_cacheWriteTokens: "キャッシュ書き込み",
+    insights_reasoningTokens: "推論トークン",
+    insights_limit: "一部のみを集計しています。所要時間には待機を含む場合があります。トークンの分類には重複があり、合計には一部のリクエストしか含まれない場合があります。使用量から支払額は判断できません。",
+    insights_last: "このレポートで最後に受信したセッションイベント",
+    insights_recent: "最近のセッションイベント",
+    insights_begin: "開始",
+    insights_finish: "終了",
+    insights_usage_event: "使用量",
+    insights_failed_event: "失敗",
+    insights_source_limit: "Codex CLI と Desktop は共通のフックを使い、トークン数を返す場合があります。Claude Code と Kimi は開始と終了を通知します。ツール名だけではプロバイダーを特定できません。",
     insights_period: "期間",
     insights_days: "過去 {n} 日間",
     insights_retained: "保持期間の全記録",
@@ -2528,8 +2658,8 @@ const I18N = {
     insights_show: "表示",
     insights_loading: "ローカルの記録を読み込み中…",
     insights_unavailable: "このボードではローカルのインサイトを利用できません。",
-    insights_off: 'このプロジェクトの収集はオフです。今後のイベントをローカルに記録するには、プロジェクトのルートで npx briefboard insights enroll を実行してください。',
-    insights_on: "このボードではリアルタイムの収集が有効です。",
+    insights_off: "このプロジェクトの収集はオフです。そのままボードを利用できます。",
+    insights_on: "このプロジェクトで収集が許可されています。受信状況を確認してください。",
     insights_empty: '該当するイベントがありません。プロジェクト、期間、収集状況を確認してください。',
     insights_partial: "一部の記録を取得できません。件数は記録済みの観測のみです。",
     insights_sources: "ボードのライブ / 履歴 / 直接実行の観測",
@@ -5900,6 +6030,165 @@ function addSourceDiagnostics(health, activity, enrolled) {
   });
 }
 
+let insightsConsent = null;
+const insightsSources = ['managed', 'codex', 'claude', 'kimi'];
+
+function insightsClient(name) {
+  return ({ codex: 'Codex', claude: 'Claude Code', kimi: 'Kimi CLI' })[name] || name || t('storage_unknown');
+}
+
+function insightsControls(host, consent) {
+  const panel = host.appendChild(storageElement('details', 'storage-panel insights-choices'));
+  const heading = panel.appendChild(storageElement('summary', '', t('insights_controls')));
+  const note = (node, key) => node.appendChild(storageElement('p', 'storage-note', t(key)));
+  if (!consent || !insightsSources.every(key => typeof consent.sources?.[key] === 'boolean')) {
+    panel.open = true;
+    note(panel, 'insights_control_error');
+    return;
+  }
+  try {
+    panel.open = !consent.enrolled && localStorage.getItem('briefboard.insights.dismissed') !== '1';
+  } catch { panel.open = !consent.enrolled; }
+  const sources = consent.sources;
+  const enabled = insightsSources.filter(key => sources[key]);
+  const name = key => key === 'managed' ? t('insights_board_choice') : insightsClient(key);
+  heading.textContent += ' · ' + (enabled.length ? enabled.map(name).join(', ') : t('insights_off'));
+  note(panel, 'insights_local');
+  note(panel, 'insights_explain');
+  const choices = panel.appendChild(storageElement('div', 'storage-actions'));
+  const inputs = insightsSources.map(key => {
+    const field = choices.appendChild(storageElement('label'));
+    const input = field.appendChild(storageElement('input'));
+    input.type = 'checkbox';
+    input.value = key;
+    input.checked = sources[key];
+    field.appendChild(storageElement('span', '', name(key)));
+    return input;
+  });
+  const actions = panel.appendChild(storageElement('div', 'storage-actions'));
+  const save = actions.appendChild(storageElement('button', 'tf-btn', t('insights_save')));
+  const skip = actions.appendChild(storageElement('button', 'tf-btn', t('insights_skip')));
+  save.type = skip.type = 'button';
+  save.id = 'insights-save';
+  skip.id = 'insights-skip';
+  const status = actions.appendChild(storageElement('span', 'storage-note'));
+  status.setAttribute('role', 'status');
+  skip.addEventListener('click', () => {
+    for (const input of inputs) input.checked = sources[input.value];
+    panel.open = false;
+    try { localStorage.setItem('briefboard.insights.dismissed', '1'); } catch { /* session only */ }
+  });
+  save.addEventListener('click', async () => {
+    if (save.disabled) return;
+    const updated = Object.fromEntries(inputs.map(input => [input.value, input.checked]));
+    if (insightsSources.every(key => sources[key] === updated[key])) {
+      panel.open = false;
+      return;
+    }
+    for (const control of [...inputs, save, skip]) control.disabled = true;
+    status.textContent = t('insights_loading');
+    try {
+      const response = await fetch('/api/insights/consent', {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-BriefBoard-Action': 'insights-consent' },
+        body: JSON.stringify({ sources: updated, revision: consent.revision }), signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok) throw new Error('Refresh');
+      if (currentView === 'insights') await loadInsights();
+    } catch {
+      status.textContent = t('insights_control_error');
+    } finally {
+      for (const control of [...inputs, save, skip]) control.disabled = false;
+    }
+  });
+  const help = panel.appendChild(storageElement('details'));
+  help.appendChild(storageElement('summary', '', t('insights_manage')));
+  note(help, 'insights_setup');
+  const files = { codex: '~/.codex/hooks.json', claude: '~/.claude/settings.json', kimi: '~/.kimi-code/config.toml' };
+  for (const [tool, file] of Object.entries(files)) {
+    help.appendChild(storageElement('p', 'storage-note', name(tool) + ' · ' + file));
+    for (const action of ['status', 'install', 'remove']) {
+      help.appendChild(storageElement('code', '', 'briefboard insights hooks ' + action + ' ' + tool));
+    }
+  }
+  note(help, 'source_help');
+  note(help, 'insights_retention');
+  help.appendChild(storageElement('code', '', 'briefboard insights retention --days N'));
+  note(help, 'insights_delete');
+  help.appendChild(storageElement('code', '', 'briefboard insights delete --confirm PROJECT_ID'));
+}
+
+function observedNumber(value) {
+  return Number.isFinite(value) ? insightsNumber(value) : t('storage_unknown');
+}
+
+function insightsActivity(host, activity, labels, usage) {
+  const panel = host.appendChild(storagePanel('insights_session_heading'));
+  const mode = value => t(value === 'direct' ? 'insights_directMode' : 'insights_managedMode');
+  insightsDefinitionList(panel, [
+    ['insights_seen', insightsNumber(activity.sessions)],
+    ['insights_projects_seen', insightsNumber(activity.activeProjects)],
+    ['insights_incomplete', insightsNumber(activity.incompleteSessions)],
+  ]);
+  panel.appendChild(storageElement('h4', 'storage-note', t('insights_last')));
+  const times = panel.appendChild(storageElement('dl', 'storage-breakdown'));
+  for (const key of insightsSources) {
+    const stamp = activity.bySource.find(row => row.value === key)?.lastEventAt;
+    times.appendChild(storageElement('dt', '', key === 'managed' ? mode(key) : insightsClient(key)));
+    times.appendChild(storageElement('dd', '', stamp ? storageDate(stamp) : t('source_empty')));
+  }
+  panel.appendChild(storageElement('p', 'storage-note', t('insights_source_limit')));
+  const usagePanel = host.appendChild(storagePanel('insights_usage'));
+  insightsUsage(usagePanel, usage);
+  if (!activity.sessions) return;
+  for (const field of ['byClient', 'byProvider', 'byModel', 'byProject', 'byMode']) {
+    const target = ['byProvider', 'byModel'].includes(field) ? usagePanel : panel;
+    const details = target.appendChild(storageElement('details', 'insights-group'));
+    details.open = field === 'byClient' || field === 'byModel';
+    details.appendChild(storageElement('summary', '', t('insights_' + field)));
+    const list = details.appendChild(storageElement('dl', 'storage-breakdown'));
+    for (const entry of activity[field]) {
+      const { value, provenance } = entry;
+      let label = value || t('storage_unknown');
+      if (field === 'byMode') label = mode(value);
+      if (field === 'byClient') label = insightsClient(value);
+      if (field === 'byProject') label = labels.get(value) || value;
+      if (provenance === 'owner-declared') label += ' · ' + t('insights_declared');
+      if (provenance === 'observed') label += ' · ' + t('insights_observed');
+      list.appendChild(storageElement('dt', '', label));
+      list.appendChild(storageElement('dd', '', insightsNumber(entry.sessions)));
+      const duration = entry.paired ? insightsTime(entry.medianDurationMs) : t('storage_unknown');
+      for (const [key, text, count] of [['insights_typical', duration, entry.paired],
+        ['insights_tokens', observedNumber(entry.reportedTotalTokens), entry.tokenSamples]]) {
+        list.appendChild(storageElement('dt', 'storage-note', t(key)));
+        list.appendChild(storageElement('dd', 'storage-note', text + ' (' + count + '/' + entry.sessions + ')'));
+      }
+    }
+  }
+  const recent = usagePanel.appendChild(storageElement('details', 'insights-group'));
+  recent.appendChild(storageElement('summary', '', t('insights_recent')));
+  for (const row of activity.recent) {
+    const kind = row.eventType.endsWith('_started') ? 'insights_begin' :
+      row.eventType.endsWith('_usage_reported') ? 'insights_usage_event' :
+      ['run_failed', 'run_timed_out'].includes(row.eventType) ? 'insights_failed_event' : 'insights_finish';
+    const parts = [storageDate(row.occurredAt), insightsClient(row.client), mode(row.mode), t(kind),
+      labels.get(row.projectId) || row.projectId];
+    recent.appendChild(storageElement('p', 'storage-note', parts.join(' · ')));
+  }
+}
+
+function insightsUsage(panel, usage) {
+  const entries = ['inputTokens', 'outputTokens', 'cachedInputTokens', 'cacheWriteTokens', 'reasoningTokens', 'totalTokens']
+    .map(key => [key === 'totalTokens' ? 'insights_tokens' : 'insights_' + key, observedNumber(usage.totals[key]?.value)]);
+  for (const [kind, label] of [['actual', 'insights_actual'], ['api-equivalent', 'insights_estimate']]) {
+    const costs = usage.costs.filter(item => item.kind === kind).map(item =>
+      new Intl.NumberFormat(lang, { style: 'currency', currency: item.currency, maximumFractionDigits: 6 }).format(item.amountMicros / 1e6));
+    entries.push([label, costs.join(' · ') || t('storage_unknown')]);
+  }
+  insightsDefinitionList(panel, entries);
+  panel.appendChild(storageElement('p', 'storage-note', t('insights_limit')));
+}
+
+
 function renderInsights() {
   for (const [node, label] of [
     ['heading', 'view_insights'], ['days-label', 'insights_period'], ['project-label', 'insights_project'],
@@ -5907,7 +6196,7 @@ function renderInsights() {
     ['task-id-label', 'insights_task_id'], ['task-submit', 'insights_show'],
   ]) insightsNode(node).textContent = t(label);
   for (const item of insightsNode('days').options) {
-    item.textContent = item.value === 'all' ? t('insights_retained') : tFill('insights_days', { n: item.value });
+    item.textContent = item.value === 'today' ? t('insights_today') : item.value === 'all' ? t('insights_retained') : tFill('insights_days', { n: item.value });
   }
   insightsNode('project').options[0].textContent = t('insights_all');
   insightsNode('status').textContent = t(insightsState) || '';
@@ -5928,6 +6217,13 @@ function renderInsights() {
   fillInsightsProjects(insightsNode('task-project'), projectIds, { preferred: currentProject, labels });
   insightsNode('inspector').hidden = projectIds.length === 0;
 
+  if (!insightsNode('project').value || insightsNode('project').value === currentProject) {
+    insightsControls(content, insightsConsent);
+  }
+  if (report.activity) {
+    const activity = content.appendChild(storageElement('div', 'storage-grid'));
+    insightsActivity(activity, report.activity, labels, report.portfolio.usage);
+  }
   const cards = content.appendChild(storageElement('div', 'storage-grid'));
   const overview = cards.appendChild(storagePanel('insights_overview'));
   insightsDefinitionList(overview, [
@@ -5990,10 +6286,15 @@ async function loadInsights() {
   insightsState = 'insights_loading';
   renderInsights();
   try {
-    const response = await fetch('/api/insights?' + insightsQuery(), { signal: request.signal, cache: 'no-store' });
+    const options = { signal: request.signal, cache: 'no-store' };
+    const [response, consent] = await Promise.all([
+      fetch('/api/insights?' + insightsQuery(), options),
+      fetch('/api/insights/consent', options).then(res => res.ok ? res.json() : null).catch(() => null),
+    ]);
     if (!response.ok) throw new Error('Insights read unavailable');
     const data = await response.json();
     if (request.signal.aborted) return;
+    insightsConsent = consent;
     insightsData = data;
     insightsState = insightsHasGaps(data.collector) ? 'insights_partial' : '';
   } catch {

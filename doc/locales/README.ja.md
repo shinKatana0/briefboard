@@ -43,7 +43,11 @@ Claude Code が実装し、Codex がレビューします。マージする変�
 
 - **Attention** には判断が必要な依頼が集まります。
 - **Storage** で空き容量と指定したフォルダーのサイズを確認できます。削除には別途許可が必要です。
-- **[Insights](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/insights.en.md)** は登録したプロジェクトの実行履歴を表示します。Codex Desktop と CLI ではフックを承認するとボード外のセッションも記録できます。Claude と Kimi の直接観測には対応していません。使用量や費用が不明な場合は不明のままです。
+- **[Insights](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/insights.en.md)** ボードから実行した作業と、Codex、Claude Code、Kimi CLI で直接始めたセッションを確認できます。比較する前に、モデル、時間、トークン数が記録された範囲をご確認ください。
+
+### 記録する情報は自分で選べます
+
+アカウント登録は不要です。BriefBoard に利用統計が送信されることはありません。初期設定では収集はオフです。プロジェクトごとに記録するツールを選べます。分析データはこの端末に保存され、プロンプトやソースコードは含まれません。AI プロバイダーのデータ処理や料金は各社の条件に従います。[収集の停止とデータの削除](https://github.com/shinKatana0/briefboard/blob/main/PRIVACY.md)。
 
 タスクとブリーフは `doc/` 内の Markdown です。`.briefboard/` のログは公開しないでください。任意の分析データは既定で `~/.briefboard/insights-v1` に保存されます。クラウドサーバーは不要です。Windows と Linux で検証しており、macOS は未検証です。
 

@@ -66,8 +66,9 @@ npx briefboard serve --agents
 
 - **要対応** に回答待ちの項目が集まります。人の判断、レビュー結果、Git のマージは別々に記録されます。
 - **ストレージ** には空き容量が表示されます。フォルダーを測る場合は起動前に許可されたローカルディレクトリを `BRIEFBOARD_STORAGE_ROOTS` に指定します。[設定方法](guide.en.md#storage-inventory)を読み、保存前に対象を確認してください。不完全な測定では削除の安全性は判断できません。使い捨てと確認された出力の整理は別途有効にします。
-- **インサイト** は対象のルートで `npx briefboard insights enroll` を実行して有効化します。`npx briefboard insights status` で確認し、ローカルボードの Insights を開きます。`npx briefboard insights import` で履歴を確認し、`--apply` を追加して取り込みます。繰り返しても同一記録は重複しません。
-- **Codex の直接観測** はプロジェクトにボードを導入せずに使えます。対象を登録してから、プロジェクトの外で `npm install --prefix ./observer-tools briefboard@0.8.1` を実行します。[設定例](../examples/insights-codex-hooks.json)には Windows なら `observer-tools/node_modules/briefboard/bin/insights-codex-hook.cmd`、Linux なら `observer-tools/node_modules/.bin/briefboard insights codex-hook` の絶対パスを指定します。空白を含むパスや一時キャッシュは避けてください。既存のフックを保持し、追加した二つだけを Desktop の Settings → Hooks または CLI の `/hooks` で確認します。同じデータ保存先を使い、登録したルートから新しいセッションを開始します。対応する開始と終了だけが記録されます。Claude と Kimi の直接観測は利用できません。 新しいセッション後に更新し、ボードと Codex フックの最新イベントを個別に確認します。`~/.codex/hooks.json` の確認は登録の有無だけです。信頼の確認は Codex で行います。
+- **インサイト** は初期設定でオフです。対象プロジェクトでボードからの実行を選択するか、ルートで `npx briefboard insights consent --enable managed` を実行します。`npx briefboard insights status` で設定と保存先を確認できます。履歴の取り込みは別の操作です。
+- **ボード外のセッション** を記録するには、プロジェクトのルートで `npx briefboard insights consent --enable claude` を実行します。Codex または Kimi CLI の場合は `claude` を `codex` または `kimi` に置き換えます。プロジェクト外の固定ディレクトリで `npm install --prefix ./observer-tools briefboard@0.8.2` を実行します。設定をバックアップしてから `./observer-tools/node_modules/.bin/briefboard insights hooks install claude` でフックを追加します。ツールが確認を求めたらコマンドを確認して承認し、新しいセッション後に最終受信時刻を確認します。直接のトークン計測は対応する Codex のリクエストのみです。料金は不明な場合があります。
+- **停止** するにはプロジェクトのルートで `npx briefboard insights consent --disable claude` を実行します。フックの削除はインストールした場所で `hooks install` を `hooks remove` に置き換えます。そのフックを使う全プロジェクトに影響します。[エクスポート、保存期間と削除](insights.en.md#storage-and-available-coverage)。
 
 ## プライバシーとトラブル対応
 
@@ -77,6 +78,8 @@ npx briefboard serve --agents
 
 ## 更新、復元、削除
 
-セッション終了後にボードを止め、未追跡ファイルと `.briefboard/installed.json` を含めてバックアップします。`npx briefboard@0.8.1 update` で計画を確認します。競合を確認してから `npx briefboard@0.8.1 update --apply` を実行します。`--force` は避けてください。再度計画と差分を確認します。元に戻す場合は、以前の実行ファイルと対応するマニフェストを一緒に復元します。置き換えられたファイルは `.briefboard/backup/` に保存されています。新規ファイルは個別に確認します。
+旧バージョンのフックを一時停止し、設定をバックアップします。古いフックと各プロジェクトのツールは個別の許可に対応していません。両方を更新し、プロジェクトごとに設定を確認してください。新しい収集元は明示的に選択するまでオフです。
 
-削除前にプロジェクト ID を控え、各ルートで `npx briefboard insights disable` を実行します。履歴は残ります。追加した二つのフックだけを外します。ボードを停止し、タスクや未マージの変更を保存してください。マニフェストを確認し、変更されていない追加ファイルと指示の追加ブロックだけを削除します。観測パッケージ、担当設定と[ローカル履歴](insights.en.md#storage-and-available-coverage)は必要に応じて別に管理します。
+セッション終了後にボードを止め、未追跡ファイルと `.briefboard/installed.json` を含めてバックアップします。`npx briefboard@0.8.2 update` で計画を確認します。競合を確認してから `npx briefboard@0.8.2 update --apply` を実行します。`--force` は避けてください。再度計画と差分を確認します。元に戻す場合は、以前の実行ファイルと対応するマニフェストを一緒に復元します。置き換えられたファイルは `.briefboard/backup/` に保存されています。新規ファイルは個別に確認します。
+
+削除前にプロジェクト ID を控え、各ルートで `npx briefboard insights disable` を実行します。履歴は残ります。追加した BriefBoard のフックだけを外します。ボードを停止し、タスクや未マージの変更を保存してください。マニフェストを確認し、変更されていない追加ファイルと指示の追加ブロックだけを削除します。観測パッケージ、担当設定と[ローカル履歴](insights.en.md#storage-and-available-coverage)は必要に応じて別に管理します。

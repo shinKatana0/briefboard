@@ -2,48 +2,68 @@
 
 # Insights on a local board
 
-Use Insights to see how long observed runs took or which tasks came back for
-rework. Collection starts off. Activate only directories you control.
-[Direct Codex sessions](workflows.en.md#4-observe-codex-without-a-board-in-your-repository)
-need separate hooks. [Managed run declarations](../insights-managed-attribution.md)
-describe roles and providers. Neither feature verifies your provider account.
+Open **Insights** on a local board to compare activity across projects. You can skip setup. [What stays on disk](../../PRIVACY.md) explains how analytics differ from task files and agent logs.
 
-## Check the active source
+## Choose a project and source
 
-On a board launched with `npx briefboard`, open **Insights**. Compare the latest event from the board with the latest Codex hook event for this project. Check the report period and project filter before concluding that events are missing.
+Before upgrading, back up your Insights directory and hook settings. Update copied project tools and replace any old hook commands before changing source permissions. Existing registrations stay unchanged until you edit them. A new or edited registration uses a permissions format older collectors cannot read. Older tools can still manage tasks, but may warn and skip analytics. If you roll back, keep observation disabled until you have reviewed the saved settings. Restoring an older registration can restore broader permissions. Keep your event history separately.
 
-The optional hook check looks for standard entries in `~/.codex/hooks.json`. Approve both commands in Codex yourself. Start a new session in the enrolled root, finish it and refresh the report. Finding entries alone cannot establish trust or prove delivery. For Claude Code and Kimi, check runs started from the board.
+In the project you want to measure, select just the sources you want in **Insights** and save. Or use a terminal from that project's root. This example opts in to task activity and runs started from the board only.
 
-## Enroll a project
-
-From an authorized project directory, run:
-
-```powershell
-npx briefboard insights enroll
+```sh
+npx briefboard insights consent --enable managed
 npx briefboard insights status
-npx briefboard serve
 ```
 
-In the repository checkout, replace `npx briefboard` with `node bin/briefboard-init.mjs`.
-Open the board on the loopback address it prints and choose **Insights**. The page offers
-7, 30 and 90 days or all retained observations. Pick a project to filter the report, or enter a task ID to inspect
-its recorded history. Use **Download redacted JSON** or **Download redacted CSV** to
-analyze the period locally. The downloadable files use export-local labels instead
-of project paths, names or task identifiers.
+View a report on a board launched with `npx briefboard`. Choose today, a recent period or all available history. Filter by project, or inspect a task ID for its recorded history. Download redacted JSON or CSV for local analysis. Check coverage before comparing projects. Exported identifiers use labels local to the download.
 
-Use `--project <absolute path>` to enroll another authorized directory from the same
-shell. To connect a known worktree or moved project, supply
-`--project-id <ID from its original enrollment>`. Keep separate projects on separate IDs,
-even if their directory names match. A shared data home aggregates board instances
-running under the same owner profile. Older board versions may have historical records
-available without a live collector. Enrolling a directory does not update or install it.
+Use `--project` with an absolute path for another authorized directory. A Git worktree or moved project needs its own permission. For a second location with the same task history, use `npx briefboard insights enroll --project-id ID`, replacing `ID` with the original project ID from `status`. This enrolls a new location for managed activity. Review its sources separately. Keep distinct projects on separate IDs. Disable a previous location before moving it.
 
-`npx briefboard insights disable` stops capture for the current directory while preserving
-its observations. Use `--project` to select a different enrolled directory. Save its ID
-from `npx briefboard insights status` and use `npx briefboard insights enroll --project-id <ID>`
-to resume the same identity. Direct loopback access is
-required for the page and downloads. A public bind, reverse proxy headers and
-cross-site requests are refused.
+Check choices with `npx briefboard insights consent`. Use `npx briefboard insights consent --disable managed` to turn off just that source, or `npx briefboard insights disable` to stop all sources at this location. Disabling preserves observations. The local report and downloads require direct loopback access.
+
+## Connect a direct source
+
+For sessions you start outside BriefBoard, choose **one** source below. You can do this without installing a board in your repository. It takes two separate actions, allowing the source for this project and installing a command hook for the tool. A hook is a small program the tool calls when a session starts or ends. It works while the board is closed.
+
+| Tool | Source | User configuration | What the handler accepts |
+| --- | --- | --- | --- |
+| [Codex CLI and local Desktop](https://developers.openai.com/codex/hooks/) | `codex` | `~/.codex/hooks.json` | Session boundaries, supported models and, on compatible clients, request attempts with reported token counts |
+| [Claude Code](https://code.claude.com/docs/en/hooks), including a Moonshot setup | `claude` | `~/.claude/settings.json` | Session boundaries and recognized model names when supplied |
+| [Kimi CLI](https://www.kimi.com/code/docs/en/kimi-code-cli/customization/hooks.html) | `kimi` | `~/.kimi-code/config.toml` | Session boundaries and recognized model names when supplied |
+
+**Example for Claude Code.** In your project, opt in to this source only. Substitute `codex` or `kimi` in the commands for a different tool.
+
+```sh
+npx briefboard insights consent --enable claude
+```
+
+Outside your projects, choose a permanent private directory. Use a simple path without spaces. Install the package here once. Run the following in that same directory. On Windows PowerShell, use `.\observer-tools\node_modules\.bin\briefboard.cmd` for the executable if script execution is restricted. The Codex Windows handler requires Node at `C:\Program Files\nodejs\node.exe` and a package path without spaces.
+
+```sh
+npm install --prefix ./observer-tools briefboard@0.8.2
+./observer-tools/node_modules/.bin/briefboard insights hooks status claude
+./observer-tools/node_modules/.bin/briefboard insights hooks install claude
+```
+
+Back up the tool's configuration before running `install`. Installation changes that user's hook configuration. It does not sign you in or change provider routing. Keep this installation and Node available. Avoid temporary `npx` paths. Each tool's commands run with your permissions. Inspect them before granting trust. In Codex, review the entries using `/hooks` or Desktop **Settings → Hooks** where available. Follow the tool's own prompts for approval or reload.
+
+**Verify.** Start a new local session in the authorized project, finish it and refresh Insights using the same profile. Check the source's last event for the project and period. A configured command does not prove trust or delivery. If nothing arrives, check the installed path, approvals, the tool's hook support and the selected project. The command's working directory must match the one in the event. A nested directory inherits the nearest registered location without crossing a Git root. A disabled location blocks inheritance.
+
+**Disconnect.** Turn off the source in the project using `npx briefboard insights consent --disable claude`. To stop the tool invoking BriefBoard across all projects, return to the permanent installation's parent and run `./observer-tools/node_modules/.bin/briefboard insights hooks remove claude`. Keep unrelated entries. To repair an installation, check `status`, verify the paths and remove only the matching entries before installing again. Review trust again if the commands change.
+
+## Upgrade existing observers
+
+Before upgrading, pause existing observation. Disable affected projects and remove old BriefBoard commands from your tools. Back up configuration first. Update the [installed board files](start.en.md#upgrade-recover-or-remove) and the dedicated package. Earlier handlers and project copies cannot enforce the new per-source controls. For an existing supported Codex template, `insights hooks install codex --replace-legacy` from the permanent installation explicitly replaces the old entries. Inspect unmatched custom entries yourself. Never overwrite another tool's settings.
+
+An existing active 0.8.1 enrollment covers managed collection. A disabled enrollment stays disabled. Direct observation with the new handlers needs a separate choice for each source and project, including Codex. Check your choices before resuming. No history is imported by an update.
+
+## Read the measurements
+
+- A session is counted once for its project and source identity. Resuming the same ID does not add a session. A matching start and end measure elapsed time including idle time. A missing end, a delayed shutdown or reuse of a closed ID limits this measurement. Overlapping sessions do not represent consecutive hours worked.
+- Codex Desktop and CLI share a hook format. The report cannot reliably separate them. Managed children normally inherit a marker to suppress direct collection. Custom wrappers that strip this marker can break that protection. Direct activity is never assigned to a task by timing.
+- A [declared model](../insights-managed-attribution.md) describes configuration. An observed model comes from an event. Neither establishes the billing provider. For Claude Code with Moonshot, keep the Claude source. An unknown provider stays unknown.
+- Compatible Codex `PostModelRequest` events can report input, output, cached input, cache writes, reasoning and total tokens. Retries with distinct attempt numbers count separately. Repeated deliveries are deduplicated. Use reported totals. Cache and reasoning fields can overlap other counts. A missing sample stays unknown. Claude and Kimi lifecycle hooks do not provide complete session token totals. Configured managed counters can provide totals separately.
+- A subscription, an API price estimate and a reported charge mean different things. These hooks do not supply a verified bill. BriefBoard does not calculate a price from a model name. Usage and duration alone cannot show whether a task succeeded or how much time you saved.
 
 ## Import supported history
 
@@ -96,9 +116,9 @@ if other sources are unavailable. It does not inspect unrelated roots.
 and collector health. By default Insights uses `insights-v1` inside BriefBoard's
 application data home. Leave this on an owner-controlled persistent local volume.
 `BRIEFBOARD_HOME` can point a separate test profile somewhere else. See the [local collection documentation](../insights-foundation.md) for the event schema and policy. The default recent-event
-retention is 365 days and the event budget is 500 MiB. The owner can edit the
-Insights-owned `policy.json` to set `retentionDays` or `maxBytes`, then run
-`npx briefboard insights prune` for the Insights store only. To remove the local analytics
+retention is 365 days and the event budget is 500 MiB. To change retention for **all** projects, for example to 90 days, run `npx briefboard insights retention --days 90`. The range is 1–3650 days. The local `policy.json` also accepts `maxBytes`. Expired records may be removed as new records arrive. Run `npx briefboard insights prune` to apply retention across the entire store.
+
+To erase one project's observations, export any reports you want to keep and copy its project ID from `npx briefboard insights status` before disabling. Stop boards and hooks, disable every registered location sharing that ID, then run `npx briefboard insights delete --confirm ID` from the disabled root with the actual ID. This permanently deletes readable events for the shared project, keeping the disabled registration. Check for unreadable records separately. To remove the local analytics
 database, stop all boards using that home, disable its collectors and remove the
 `insights-v1` directory after protecting any reports you wish to keep. Project
 ledgers and workflow evidence belong to the projects and are unaffected.

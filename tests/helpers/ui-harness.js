@@ -141,6 +141,7 @@ class FakeElement {
   constructor(tag) {
     this.tagName = String(tag || 'div').toUpperCase();
     this.children = [];
+    this.firstChild = null;
     this.style = {};
     this.dataset = {};
     this.classList = new ClassList();
@@ -201,14 +202,23 @@ class FakeElement {
     this.focused = true;
     if (this.ownerDocument) this.ownerDocument.activeElement = this;
   }
+  replaceChildren(...children) {
+    this.children.length = 0;
+    this.firstChild = null;
+    this.textContent = '';
+    this._innerHTML = '';
+    for (const child of children) this.appendChild(child);
+  }
   appendChild(child) {
     this.children.push(child);
+    this.firstChild = this.children[0];
     if (child && !child.ownerDocument) child.ownerDocument = this.ownerDocument;
     return child;
   }
   removeChild(child) {
     const i = this.children.indexOf(child);
     if (i >= 0) this.children.splice(i, 1);
+    this.firstChild = this.children[0] ?? null;
     return child;
   }
   remove() {

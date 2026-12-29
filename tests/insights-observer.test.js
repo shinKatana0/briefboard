@@ -101,11 +101,21 @@ test('documented Codex hooks record distinct boundaries silently and never assoc
   await direct({ ...start, unused: 'x'.repeat(70 * 1024) });
   assert.deepEqual((await readInsights({ home })).events, []);
 
+  await cli(project, home, ['consent', '--enable', 'codex']);
+  await run(start, { managed: true });
+  await direct({ ...start, cwd: other });
+  await direct({ ...start, source: 'compact' });
+  await direct({ ...start, hook_event_name: 'Stop' });
+  await direct({ ...end, reason: 'unsupported' });
+  await direct('not JSON');
+  await direct({ ...start, unused: 'x'.repeat(70 * 1024) });
+  assert.deepEqual((await readInsights({ home })).events, []);
   const startOptions = verifyWindowsShells ? { shell: 'cmd' } : undefined;
   await Promise.all([run(start, startOptions), run(start, startOptions)]);
   await run(end, verifyWindowsShells ? { shell: 'powershell' } : undefined);
   const first = (await readInsights({ home })).events;
   await direct(start);
+  await direct({ ...start, source: 'resume' });
   await direct(end);
   assert.deepEqual((await readInsights({ home })).events, first);
   await direct({ ...end, session_id: 'PRIVATE_END_ONLY' });
@@ -161,4 +171,107 @@ test('documented Codex hooks record distinct boundaries silently and never assoc
   assert.equal((await readInsights({ home })).events.length, 3);
   t.diagnostic('Direct hook evidence: 1 start, 2 ends, 1 matched wall-clock window; ' +
     (verifyWindowsShells ? 'exact Windows launcher exercised via CMD and PowerShell.' : 'portable CLI entrypoint exercised.'));
+});
+
+const { setSource } = require('../server/insights-consent');
+const { observeClaudeHook, observeKimiHook } = require('../server/insights-observer');
+
+function deliver(adapter, cwd, home, packet) {
+  return adapter(cwd, { home, input: Readable.from([JSON.stringify({ cwd, ...packet })]) });
+}
+
+test('direct observation respects project boundaries, opt-outs and provider identity without a running board', async (t) => {
+  const root = tempDir('briefboard-hooks-');
+  t.after(() => removeTree(root));
+  const home = path.join(root, 'profile');
+  const project = path.join(root, 'Harbor Δ');
+  const sub = path.join(project, 'src', 'deep');
+  const nested = path.join(project, 'nested');
+  const linked = path.join(project, 'tree');
+  const namesake = path.join(root, 'other', 'Harbor Δ');
+  for (const dir of [sub, nested, linked, namesake]) await fs.mkdir(dir, { recursive: true });
+  await fs.mkdir(path.join(nested, '.git'));
+  await fs.writeFile(path.join(linked, '.git'), 'gitdir: ../.git/worktrees/tree\n');
+  const start = {
+    session_id: 'PRIVATE_SHARED', hook_event_name: 'SessionStart', source: 'startup',
+    model: 'kimi-k2.5', profile: 'PRIVATE_PROFILE', session_title: 'PRIVATE_TITLE',
+    prompt: 'PRIVATE_TEXT', transcript_path: 'PRIVATE_PATH',
+  };
+  const end = { ...start, hook_event_name: 'SessionEnd', reason: 'exit' };
+  const read = async () => (await readInsights({ home })).events;
+  const send = (adapter, dir, packet = start) => deliver(adapter, dir, home, packet);
+  await setSource(project, 'claude', true, { home });
+  for (const dir of [nested, linked, namesake]) await send(observeClaudeHook, dir);
+  await send(observeClaudeHook, project, { ...start, cwd: namesake });
+  await send(observeKimiHook, project);
+  await send(observeCodexHook, sub);
+  assert.deepEqual(await read(), []);
+  await Promise.all([send(observeClaudeHook, sub), send(observeClaudeHook, sub)]);
+  await send(observeClaudeHook, sub, { ...start, source: 'resume' });
+  await send(observeClaudeHook, sub, { ...end, reason: 'prompt_input_exit' });
+  await setSource(project, 'kimi', true, { home });
+  await send(observeKimiHook, sub);
+  await send(observeKimiHook, sub, end);
+  await setSource(project, 'claude', false, { home });
+  await send(observeClaudeHook, project, { ...start, session_id: 'PRIVATE_REVOKED' });
+  await send(observeKimiHook, sub, { ...start, session_id: 'PRIVATE_NEXT', model: 'PRIVATE_MODEL' });
+  const events = await read();
+  assert.equal(events.length, 5);
+  assert.equal(events.filter(x => x.payload.adapter === 'claude-hook').length, 2);
+  assert.equal(events.filter(x => x.payload.adapter === 'kimi-hook').length, 3);
+  assert.equal(new Set(events.map(x => x.sourceRecordId)).size, 3);
+  assert.equal(events.filter(x => x.model === 'kimi-k2.5').length, 2);
+  assert.ok(events.every(x => x.runId === null && x.taskId === null));
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_|Harbor/);
+
+  await setSource(sub, 'codex', true, { home });
+  await send(observeKimiHook, sub, { ...start, session_id: 'OTHER' });
+  await disableInsights(sub, { home });
+  await send(observeKimiHook, sub, { ...start, session_id: 'OTHER' });
+  assert.equal((await read()).length, 5);
+});
+
+test('Codex usage is per attempt, retry-safe and limited to counters', async (t) => {
+  const root = tempDir('briefboard-attempt-');
+  t.after(() => removeTree(root));
+  const home = path.join(root, 'profile');
+  const project = path.join(root, 'project');
+  await fs.mkdir(project);
+  const event = {
+    hook_event_name: 'PostModelRequest', session_id: 'PRIVATE_SESSION', request_id: 'PRIVATE_REQUEST',
+    attempt_number: 1, status: 'failed', error: 'PRIVATE_ERROR', turn_id: 'PRIVATE_TURN',
+    model: 'gpt-5.3-codex', token_usage: {
+      input_tokens: 120, output_tokens: 15, total_tokens: 135, reasoning_output_tokens: 6,
+      cached_input_tokens: 85, cache_write_input_tokens: 5, nested: 'PRIVATE_NESTED',
+    },
+  };
+  const send = (packet) => deliver(observeCodexHook, project, home, packet);
+  await send(event);
+  assert.deepEqual((await readInsights({ home })).events, []);
+  await setSource(project, 'codex', true, { home });
+  const start = { ...event, hook_event_name: 'SessionStart', source: 'resume' };
+  await send(start);
+  await send({ ...start, session_id: 'COMPACT', source: 'compact' });
+  await send(event);
+  await send(event);
+  await send({ ...event, attempt_number: 2, status: 'completed', token_usage: { output_tokens: 7 } });
+  await send({ ...event, attempt_number: 3, token_usage: { input_tokens: -1 } });
+  await send({ ...event, attempt_number: 4, token_usage: null });
+  await send({ ...event, request_id: null });
+  await send({ ...event, request_id: 'other', padding: 'x'.repeat(70000) });
+  await send({ ...start, hook_event_name: 'Interrupt' });
+  await disableInsights(project, { home });
+  await send({ ...event, request_id: 'revoked' });
+  const { events } = await readInsights({ home });
+  assert.equal(events.length, 3);
+  const usage = events.filter(row => row.eventType === 'observer_usage_reported');
+  const sessionHash = events.find(row => row.eventType === 'observer_session_started').sourceRecordId;
+  assert.equal(usage.length, 2);
+  assert.deepEqual(usage.find(row => row.payload.inputTokens).payload, {
+    adapter: 'codex-hook', counter: 'delta', sessionHash,
+    inputTokens: 120, outputTokens: 15, totalTokens: 135, cachedInputTokens: 85, cacheWriteTokens: 5, reasoningTokens: 6,
+  });
+  assert.deepEqual(usage.find(row => row.payload.outputTokens === 7).payload,
+    { adapter: 'codex-hook', counter: 'delta', sessionHash, outputTokens: 7 });
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_/);
 });

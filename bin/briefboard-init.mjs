@@ -1542,6 +1542,8 @@ Manage the board
   npx briefboard stop             Stop a board for this project.
   npx briefboard update           Preview changes. Add --apply to install updates.
   npx briefboard insights status  Check local enrollment and storage. Collection is opt-in.
+  npx briefboard insights --help  Choose sources, stop collection or manage retention.
+  npx briefboard insights consent Show this project's choices. External sessions also need local hooks.
   npx briefboard --version        Show the package version.
 
 Guides and troubleshooting https://github.com/shinKatana0/briefboard#readme`);

@@ -3294,7 +3294,7 @@ Storage 設定では全体の既定値とプロジェクトごとの上書きを
 
 **ストレージ** では空き容量を確認できます。フォルダーの集計には `BRIEFBOARD_STORAGE_ROOTS` に `[{"label":"Build","path":"/srv/build"}]` のような JSON を指定し、パスを許可されたローカルディレクトリに置き換えて再起動します。15 分ごとに更新されます。部分的な測定では全体の容量は分かりません。既定の空き容量の警告は 50 GiB 未満、重大な警告は 20 GiB 未満です。24 時間に 5 GiB 以上増えた場合も通知します。`BRIEFBOARD_STORAGE_ALERTS` の `warningGiB`、`criticalGiB`、`growthGiB` で調整できます。使い捨てのブリーフィング出力を管理するには `BRIEFBOARD_ORDINARY_SESSION_OUTPUT=briefing` と `BRIEFBOARD_MANAGED_DISPOSABLE=1` の両方が必要です。保護対象や実行中の出力は残ります。ローカル機能にはプロキシを介さず直接接続します。
 
-**インサイト** は対象ディレクトリで `npx briefboard insights enroll` を実行して有効化します。`status` で ID と保存先を確認し、関連する作業ツリーには同じ `--project-id` を指定します。`import` でプレビューし、`--apply` でタスクの状態と確認できた実行記録を重複なく取り込みます。`--utc-offset` はすべての現地時刻の時差が分かる場合にのみ指定します。期間は 7 日、30 日、90 日、全期間から選べます。匿名化された CSV と JSON も共有前に確認します。`~/.briefboard/insights-v1` は機密情報を含み得るセッションログとは別に保存されます。既定の保持設定は 365 日と 500 MiB です。`disable` で収集が止まり、`prune` はローカルの分析データ全体に保持設定を適用します。Codex の直接観測にはユーザーによるフックの承認と登録したルートからの起動が必要です。終了だけでは成功を判断できません。Claude と Kimi は管理された実行で記録できます。[設定と解除](start.ja.md)
+**インサイト** は初期設定でオフです。プロジェクトごとにボードからの実行、Codex、Claude Code、Kimi CLI を個別に選択してください。ボード外のセッションには対応するフックも必要です。[設定と解除](start.ja.md)。
 
 ### 実行と判断の管理
 

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-29
+
+- Choose local activity sources separately for each project in Insights. A new board starts with collection off. Connecting an agent leaves those choices alone.
+- Observe direct Codex, Claude Code and Kimi CLI sessions with optional local hooks. Check for events even when the board was closed. Codex can report token counts per request attempt on compatible versions.
+- See coverage by project, tool, provider, model and execution mode. Missing usage and prices stay unknown.
+- [Update existing handlers](doc/guide/insights.en.md#upgrade-existing-observers) before relying on separate permissions. Earlier project copies and hook targets do not understand them. Existing local history stays in place.
+
 ## [0.8.1] - 2026-12-29
 
 - Run `npx briefboard` in a Git project to open the board. Existing scripts can keep using `init`, `serve` and `serve --agents`.
@@ -916,6 +923,7 @@ First public slice.
   `HOST` / `AGENTBOARD_HOST`.
 - Zero runtime dependencies; requires Node.js >= 21.
 
+[0.8.2]: https://github.com/shinKatana0/briefboard/releases/tag/v0.8.2
 [0.8.1]: https://github.com/shinKatana0/briefboard/releases/tag/v0.8.1
 [0.8.0]: https://github.com/shinKatana0/briefboard/releases/tag/v0.8.0
 [Unreleased]: https://keepachangelog.com/en/1.1.0/

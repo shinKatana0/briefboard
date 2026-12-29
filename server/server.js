@@ -1331,6 +1331,25 @@ function agentRequest(req, res, url) {
   });
 }
 
+function consentRequest(req, res, url) {
+  const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+  const problem = (code, error) => json(res, code, { error }, headers);
+  if (!ownerStorageRequest(req)) return problem(403, 'local');
+  if (url.search) return problem(400, 'invalid');
+  const { consentView, saveConsent } = require('./insights-consent');
+  const respond = promise => promise.then(view => json(res, 200, view, headers))
+    .catch(() => problem(409, 'consent-unavailable'));
+  if (req.method === 'GET') return respond(consentView(PROJECT));
+  if (req.method !== 'POST') return problem(405, 'invalid');
+  if (req.headers.origin !== 'http://' + req.headers.host ||
+      req.headers['x-briefboard-action'] !== 'insights-consent') return problem(403, 'local');
+  if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) return problem(415, 'invalid');
+  readJsonBody(req, (err, body) => {
+    if (err) return problem(err.httpStatus || 400, 'invalid');
+    respond(saveConsent(PROJECT, body));
+  });
+}
+
 function insightsRequest(req, res, url) {
   const headers = { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' };
   if (!ownerStorageRequest(req)) {
@@ -2929,6 +2948,11 @@ const routeRequest = (req, res) => {
 
   if (url.pathname === '/api/agents') {
     agentRequest(req, res, url);
+    return;
+  }
+
+  if (url.pathname === '/api/insights/consent') {
+    consentRequest(req, res, url);
     return;
   }
 

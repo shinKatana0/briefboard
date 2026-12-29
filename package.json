@@ -1,6 +1,6 @@
 {
   "name": "briefboard",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "A local board for Git projects. Write tasks in your browser, run Codex, Claude Code or Kimi, and review changes before merging.",
   "license": "MIT",
   "author": "briefboard contributors",

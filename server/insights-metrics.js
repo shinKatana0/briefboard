@@ -1,6 +1,7 @@
 'use strict';
 
 const { cleanManagedAttribution } = require('./insights-attribution');
+const { USAGE, TOKEN_FIELDS, cleanObserver, observedModel, directKey, sessionUsage } = require('./insights-usage');
 
 const SCHEMA_VERSION = 1;
 const MAX_REPORT_EVENTS = 100000;
@@ -18,7 +19,7 @@ const REVIEW_EVENTS = new Set(['review_passed', 'review_changes_required', 'revi
 const INTERVENTION_EVENTS = new Set(['human_input_received', 'approval_granted', 'approval_denied', 'manual_intervention']);
 const TOKEN_EVENTS = new Set(['usage_reported', 'token_usage_reported']);
 const OBSERVER_EVENTS = new Set([
-  'observer_session_started', 'observer_session_ended',
+  'observer_session_started', 'observer_session_ended', USAGE,
 ]);
 const EVENT_TYPES = new Set([
   ...TASK_EVENTS, ...RUN_EVENTS, ...REVIEW_EVENTS, ...INTERVENTION_EVENTS, ...OBSERVER_EVENTS,
@@ -34,7 +35,6 @@ const RUN_KINDS = new Set(['briefing', 'worker', 'reviewer', 'orchestrator']);
 const OUTCOMES = new Set(['passed', 'failed', 'cancelled', 'timed_out']);
 const PROVIDERS = new Set(['codex', 'openai', 'openai-compatible', 'claude', 'claude-code', 'local']);
 const COST_KINDS = new Set(['actual', 'api-equivalent', 'subscription-allocation']);
-const TOKEN_FIELDS = ['inputTokens', 'cachedInputTokens', 'outputTokens', 'reasoningTokens', 'totalTokens'];
 const SIGNAL_RULES = Object.freeze({
   'repeated-review-changes': 3,
   'repeated-run-timeouts': 2,
@@ -76,7 +76,7 @@ function enumValue(value, allowed) {
 function safePayload(type, raw) {
   const data = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   if (OBSERVER_EVENTS.has(type)) {
-    return { adapter: data.adapter === 'codex-hook' ? data.adapter : null };
+    return cleanObserver(type, data);
   }
   if (type === 'review_requested' && data.dispatch === 'started') return { dispatch: 'started' };
   if (TASK_EVENTS.has(type) || type === 'review_requested' || type === 'review_changes_required') {
@@ -160,6 +160,20 @@ function normalize(events, options) {
       excluded.duplicateEvents += 1;
       continue;
     }
+    const payload = safePayload(raw.eventType, raw.payload);
+    const sourceRecordId = typeof raw.sourceRecordId === 'string' && /^[a-f0-9]{64}$/.test(raw.sourceRecordId) ? raw.sourceRecordId : null;
+    if (raw.source === OBSERVER && (!payload || !sourceRecordId)) {
+      excluded.invalidRecords += 1;
+      continue;
+    }
+    if (raw.source === OBSERVER) {
+      const delivery = JSON.stringify([raw.projectId, raw.eventType, payload.adapter, sourceRecordId]);
+      if (seen.has(delivery)) {
+        excluded.duplicateEvents++;
+        continue;
+      }
+      seen.add(delivery);
+    }
     seen.add(key);
     if (timestamp >= window.toMs) continue;
     observations.push({
@@ -169,12 +183,12 @@ function normalize(events, options) {
       taskId: getId(raw.taskId),
       runId: getId(raw.runId),
       source: raw.source,
-      sourceRecordId: typeof raw.sourceRecordId === 'string' && /^[a-f0-9]{64}$/.test(raw.sourceRecordId) ? raw.sourceRecordId : null,
+      sourceRecordId,
       occurredAt: raw.occurredAt,
       observedAt: raw.observedAt,
       provider: enumValue(raw.provider, PROVIDERS),
-      model: getId(raw.model),
-      payload: safePayload(raw.eventType, raw.payload),
+      model: raw.source === OBSERVER ? observedModel(payload.adapter, raw.model) : getId(raw.model),
+      payload,
       timestamp,
     });
   }
@@ -244,14 +258,13 @@ function eventCoverage(rows) {
 }
 
 function observerStats(rows, window) {
-  const key = (event) => event.sourceRecordId && JSON.stringify([event.projectId, event.sourceRecordId]);
   const started = rowsOfType(rows, 'observer_session_started');
   const ended = coveredEvents(rowsOfType(rows, 'observer_session_ended'), window);
   const startsInWindow = coveredEvents(started, window);
-  const startTimes = new Map(started.filter(key).map((event) => [key(event), event.timestamp]));
+  const startTimes = new Map(started.filter(directKey).map((event) => [directKey(event), event.timestamp]));
   const spans = [];
   for (const end of ended) {
-    const start = startTimes.get(key(end));
+    const start = startTimes.get(directKey(end));
     if (start !== undefined && end.timestamp >= start) spans.push(end.timestamp - start);
   }
   return {
@@ -372,7 +385,7 @@ function distinctRunFacts(rows) {
   const facts = new Map();
   for (const row of rows) {
     const key = JSON.stringify([row.eventType, row.timestamp, row.taskId, row.payload]);
-    if (!facts.has(key)) facts.set(key, row);
+    if (!facts.has(key) || row.source === LIVE) facts.set(key, row);
   }
   return [...facts.values()];
 }
@@ -405,7 +418,7 @@ function addAttempt(bucket, attempt) {
   }
 }
 
-function managedAttemptStats(events, window) {
+function managedAttemptStats(events, window, sessions) {
   const properties = { byHarness: 'harness', byProvider: 'provider', byModel: 'model', byRole: 'role', byTaskType: 'taskType' };
   const dimensions = Object.fromEntries(Object.keys(properties).map(key => [key, new Map()]));
   const totals = attemptBucket(null);
@@ -440,6 +453,17 @@ function managedAttemptStats(events, window) {
     if (totalsReported.size > 1) coverage.conflictingUsage++;
     const attempt = { started: start?.timestamp >= window.fromMs, terminal, duration,
       totalTokens: totalsReported.size === 1 ? totalsReported.values().next().value : null };
+    if (sessions) {
+      const client = attribution.harness === 'claude-code' ? 'claude' :
+        attribution.harness === 'kimi-cli' ? 'kimi' : attribution.harness ?? null;
+      sessions.push({
+        mode: 'managed', source: 'managed', client, projectId: observations[0].projectId,
+        provider: attribution.provider ?? null, model: attribution.model ?? null,
+        provenance: attribution.model ? 'owner-declared' : 'unknown',
+        duration, totalTokens: attempt.totalTokens,
+        events: coveredEvents([start, end].filter(Boolean), window),
+      });
+    }
     addAttempt(totals, attempt);
     for (const [dimension, property] of Object.entries(properties)) {
       const value = attribution[property] ?? null;
@@ -501,7 +525,7 @@ function executionStats(allRows, window) {
   };
 }
 
-function usageStats(events) {
+function usageStats(events, direct) {
   const tokenReports = events.filter(event => TOKEN_EVENTS.has(event.eventType));
   const sourceKey = event => JSON.stringify([event.projectId, event.sourceRecordId ?? event.eventId]);
   const tokens = [];
@@ -514,6 +538,10 @@ function usageStats(events) {
     } else {
       conflictingTokenReports += group.length;
     }
+  }
+  for (const session of direct) {
+    for (const token of session.tokens) tokens.push(token);
+    conflictingTokenReports += session.conflicts;
   }
   const costs = rowsOfType(events, 'cost_reported').filter(({ payload }) => payload.kind !== null &&
     payload.currency !== null && payload.amountMicros !== null &&
@@ -530,7 +558,7 @@ function usageStats(events) {
   }
   const totals = {};
   for (const field of TOKEN_FIELDS) {
-    const values = tokens.map(row => row.payload[field]).filter(value => value !== null);
+    const values = tokens.map(row => row.payload[field]).filter(value => value != null);
     totals[field] = { value: values.length ? values.reduce((sum, value) => sum + value, 0) : null, samples: values.length };
   }
   const byKind = groupBy(uniqueCosts, event => JSON.stringify([event.payload.kind, event.payload.currency]));
@@ -547,11 +575,32 @@ function usageStats(events) {
   };
 }
 
-function groupMetrics(rows, window) {
+function groupMetrics(rows, window, sessions) {
   const events = coveredEvents(rows, window);
   const tasks = groupBy(rows, taskKey);
   const delivery = deliveryStats(events, tasks, window);
-  const managedAttempts = managedAttemptStats(rows, window);
+  const managedAttempts = managedAttemptStats(rows, window, sessions);
+  const direct = [];
+  for (const history of groupBy(rows.filter(row => row.source === OBSERVER), directKey).values()) {
+    const selected = coveredEvents(history, window);
+    if (!selected.length) continue;
+    const usage = sessionUsage(history, window);
+    direct.push(usage);
+    if (!sessions) continue;
+    const start = history.find(row => row.eventType === 'observer_session_started');
+    const end = selected.find(row => row.eventType === 'observer_session_ended');
+    const client = history[0].payload.adapter.slice(0, -5);
+    const models = new Set(history.map(row => row.model).filter(Boolean));
+    const totals = usage.tokens.map(row => row.payload.totalTokens).filter(value => value != null);
+    sessions.push({
+      mode: 'direct', source: client, client, projectId: history[0].projectId, provider: null,
+      model: models.size === 1 ? models.values().next().value : null,
+      provenance: models.size === 1 ? 'observed' : 'unknown',
+      duration: start && end && end.timestamp >= start.timestamp ? end.timestamp - start.timestamp : null,
+      totalTokens: totals.length ? totals.reduce((sum, value) => sum + value, 0) : null,
+      events: selected,
+    });
+  }
   const reviewPassed = rowsOfType(events, 'review_passed').length;
   const changesRequired = rowsOfType(events, 'review_changes_required').length;
   const reviewRejected = rowsOfType(events, 'review_rejected').length;
@@ -588,7 +637,7 @@ function groupMetrics(rows, window) {
       interventionCoverage: null,
       completedWithoutIntervention: null,
     },
-    usage: usageStats(events),
+    usage: usageStats(events, direct),
     resources: { latestStorage: storage ? { at: storage.occurredAt, ...storage.payload } : null },
   };
 }
@@ -637,14 +686,52 @@ function collectSignals(events, rules) {
   return results;
 }
 
+function activitySummary(sessions) {
+  function breakdown(field) {
+    const groups = groupBy(sessions, row => JSON.stringify([row[field], field === 'model' ? row.provenance : null]));
+    return Array.from(groups.values(), group => {
+      const durations = group.map(row => row.duration).filter(value => value !== null);
+      const totals = group.map(row => row.totalTokens).filter(value => value !== null);
+      let lastEventAt = null;
+      for (const row of group) {
+        for (const event of row.events) {
+          if (field === 'source' && event.source === HISTORICAL) continue;
+          if (!lastEventAt || event.observedAt > lastEventAt) lastEventAt = event.observedAt;
+        }
+      }
+      return {
+        value: group[0][field],
+        ...(field === 'model' ? { provenance: group[0].provenance } : {}),
+        sessions: group.length, paired: durations.length,
+        medianDurationMs: durationStats(durations, group.length).medianMs, lastEventAt,
+        reportedTotalTokens: totals.length ? totals.reduce((sum, value) => sum + value, 0) : null,
+        tokenSamples: totals.length,
+      };
+    });
+  }
+  const recent = sessions.flatMap(({ client, mode, projectId, model, events }) =>
+    events.map(event => ({ client, mode, projectId, model: event.model ?? model,
+      eventType: event.eventType, occurredAt: event.occurredAt })));
+  const byProject = breakdown('projectId');
+  return {
+    sessions: sessions.length, activeProjects: byProject.length,
+    incompleteSessions: sessions.filter(row => row.duration === null).length,
+    byClient: breakdown('client'), byProvider: breakdown('provider'), byModel: breakdown('model'),
+    byProject, byMode: breakdown('mode'), bySource: breakdown('source'),
+    recent: recent.sort((a, b) => b.occurredAt.localeCompare(a.occurredAt)).slice(0, 10),
+  };
+}
+
 function reportFrom({ observations, window, excluded }, options) {
   const groups = groupBy(observations, event => event.projectId);
-  const portfolio = groupMetrics(observations, window);
+  const sessions = [];
+  const portfolio = groupMetrics(observations, window, sessions);
   return {
     schemaVersion: SCHEMA_VERSION,
     window: { from: window.from, to: window.to },
     coverage: { ...portfolio.coverage, ...excluded },
     portfolio,
+    activity: activitySummary(sessions),
     projects: Array.from(groups, ([projectId, rows]) => ({ projectId, ...groupMetrics(rows, window) })),
     signals: collectSignals(coveredEvents(observations, window), options.signals),
   };
@@ -683,20 +770,29 @@ function exportInsightsJson(events, options = {}) {
   const report = reportFrom(input, options);
   const alias = exportAliases();
   const redactedProvider = provider => provider?.startsWith('custom:') ? alias('provider', provider) : provider;
+  function publicPayload(event) {
+    if (event.eventType === USAGE) {
+      const { sessionHash, ...fields } = event.payload;
+      return fields;
+    }
+    if (event.eventType === 'run_attributed') return {
+      ...event.payload, provider: redactedProvider(event.payload.provider), model: alias('model', event.payload.model),
+    };
+    return event.payload;
+  }
   const observations = coveredEvents(input.observations, input.window).map(event => ({
     event: alias('event', event.eventId, event.projectId),
     project: alias('project', event.projectId),
     task: alias('task', event.taskId, event.projectId),
     run: alias('run', event.runId, event.projectId),
-    ...(event.source === OBSERVER ? { observedSession: alias('direct', event.sourceRecordId, event.projectId) } : {}),
+    ...(event.source === OBSERVER ? { observedSession: alias('direct', directKey(event), event.projectId) } : {}),
     eventType: event.eventType,
     occurredAt: event.occurredAt,
     observedAt: event.observedAt,
     source: event.source,
     provider: event.provider,
     model: alias('model', event.model),
-    payload: event.eventType === 'run_attributed' ? { ...event.payload, provider: redactedProvider(event.payload.provider),
-      model: alias('model', event.payload.model) } : event.payload,
+    payload: publicPayload(event),
   }));
   const redactedGroup = group => ({
     ...group,
@@ -735,7 +831,7 @@ function exportInsightsCsv(events, options = {}) {
     'tasks_integrated', 'median_cycle_ms', 'cycle_samples', 'first_observed_review_acceptance', 'review_accepts', 'first_observed_review_sample',
     'recorded_interventions', 'run_effort_ms', 'active_wall_ms', 'paired_runs', 'reported_total_tokens', 'total_token_samples',
     'direct_observations', 'direct_sessions_started', 'direct_sessions_ended', 'direct_session_window_samples',
-    'direct_median_session_window_ms'];
+    'direct_median_session_window_ms', 'input_tokens', 'cached_input_tokens', 'cache_write_tokens', 'output_tokens', 'reasoning_tokens'];
   const rows = [header];
   for (const [index, group] of [report.portfolio, ...report.projects].entries()) {
     const { coverage, delivery, execution, quality, human, usage, directExecution } = group;
@@ -748,6 +844,8 @@ function exportInsightsCsv(events, options = {}) {
       usage.totals.totalTokens.value, usage.totals.totalTokens.samples,
       coverage.direct, directExecution.started, directExecution.ended, directExecution.observedSessionWindow.sampleCount,
       directExecution.observedSessionWindow.medianMs,
+      usage.totals.inputTokens.value, usage.totals.cachedInputTokens.value, usage.totals.cacheWriteTokens.value,
+      usage.totals.outputTokens.value, usage.totals.reasoningTokens.value,
     ]);
   }
   return rows.map(row => row.map(csvCell).join(',')).join('\r\n') + '\r\n';

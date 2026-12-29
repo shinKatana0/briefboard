@@ -13,9 +13,9 @@ a worker. For direct Codex observation alone, skip ahead to [example 4](#4-obser
 | --- | --- | --- |
 | Codex CLI with `exec` | `codex` | Optional approved hooks |
 | Codex Desktop | Use the separate CLI for managed roles | Optional approved hooks |
-| Claude Code with `-p` | `claude` | Unavailable |
-| Claude Code already using Moonshot | `claude:moonshot` | Unavailable |
-| Kimi CLI with `-p` | `kimi` or `kimi:moonshot` if known | Unavailable |
+| Claude Code with `-p` | `claude` | Optional lifecycle hooks |
+| Claude Code already using Moonshot | `claude:moonshot` | Optional lifecycle hooks |
+| Kimi CLI with `-p` | `kimi` or `kimi:moonshot` if known | Optional lifecycle hooks |
 | Custom CLI, including one using a compatible API | Set `BRIEFBOARD_WORKER_CMD` or `BRIEFBOARD_REVIEW_CMD` before plain `npx briefboard serve`. See [command templates](guide.en.md#10-agent-sessions-opt-in). | Unavailable |
 
 1. **Install** your CLI separately. Check that the version you use supports the invocation above.
@@ -69,18 +69,7 @@ Changing roles affects subsequent launches. Restore the earlier pair the same wa
 
 ## 4. Observe Codex without a board in your repository
 
-Run `npx briefboard insights enroll` from the exact directory where you open Codex.
-Use the [permanent installation and hook instructions](start.en.md) and adapt
-the [example](../examples/insights-codex-hooks.json) to your executable paths.
-Merge both entries into your existing hooks. Review and approve them in Desktop
-**Settings → Hooks** or CLI `/hooks` if supported. Leave other entries intact.
-
-Open a fresh session in that directory, then close it. Check **Insights** on a local
-board using the same profile. Only `SessionStart` with `startup` and `SessionEnd`
-with `other` qualify. Check both working directories and the installed command
-if nothing arrives. The interval includes idle time. It cannot prove task success
-or recover earlier conversations. Remove just these two entries to stop observing.
-Use `npx briefboard insights disable` to stop all collection for this directory.
+In the project root, choose `npx briefboard insights consent --enable codex`. [Install the Codex hook](insights.en.md#connect-a-direct-source) from a stable package. Review it in Desktop **Settings → Hooks** or CLI `/hooks` where supported. Open a session, finish it and check the last event on a local board using the same profile. The shared hook format cannot reliably tell Desktop from CLI. Elapsed time includes idle time. Use `npx briefboard insights consent --disable codex` in this root to stop capture here. Remove the command separately to stop receiving callbacks for all projects.
 
 ## 5. Compare activity across projects
 

@@ -6,7 +6,11 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { cleanManagedAttribution, validReportedTokens } = require('./insights-attribution');
 
+const { USAGE, cleanObserver, observedModel } = require('./insights-usage');
+
 const VERSION = 1;
+// Older collectors accept any version-one enrollment as an unconditional grant.
+const SOURCE_ENROLLMENT_VERSION = 2;
 const SHARDS = 256;
 const RECORD_BYTES = 2048;
 const CHARGED_BYTES = 4096;
@@ -28,9 +32,8 @@ const TRANSITIONS = new Set([
 ]);
 const RUNS = new Set(['run_started', 'run_finished', 'run_failed', 'run_cancelled']);
 const OBSERVER_EVENTS = new Set([
-  'observer_session_started', 'observer_session_ended',
+  'observer_session_started', 'observer_session_ended', USAGE,
 ]);
-const OBSERVER_MODEL = /^(?:gpt-[0-9][a-z0-9]{0,9}|codex|o[1-9][0-9]{0,2})(?:[.-][a-z0-9]{1,12}){0,4}$/i;
 const CRITERION_VERDICTS = new Set(['satisfied', 'not-satisfied', 'insufficient-evidence']);
 const health = { dropped: 0, lastError: null, lastIngestedAt: null };
 let pending = 0;
@@ -147,16 +150,35 @@ async function enrollmentLocator(projectRoot, root) {
   return path.join(root, 'enrollments', digest(foldedPath(canonical)) + '.json');
 }
 
-async function getEnrollment(projectRoot, { home } = {}) {
+function enrollmentSources(saved) {
+  // The original enrollment explicitly authorized managed events only.
+  if (saved.schemaVersion === VERSION && Object.keys(saved).length === 2 && Object.hasOwn(saved, 'projectId')) {
+    return { managed: true, codex: false, claude: false, kimi: false };
+  }
+  const { sources, revision } = saved;
+  if (saved.schemaVersion !== SOURCE_ENROLLMENT_VERSION ||
+      Object.keys(saved).length !== 4 || typeof revision !== 'string' || !UUID.test(revision) || !object(sources) ||
+      Object.keys(sources).length !== 4 ||
+      !['managed', 'codex', 'claude', 'kimi'].every(key => typeof sources[key] === 'boolean')) {
+    fail('invalid-consent');
+  }
+  return sources;
+}
+
+async function getEnrollment(projectRoot, { home, includeDisabled = false, details = false } = {}) {
   const root = dataRoot(home);
   try {
     await directory(path.join(root, 'enrollments'));
     const locator = await enrollmentLocator(projectRoot, root);
-    const saved = await optionalJson(locator);
-    if (!saved) return null;
-    if (saved.schemaVersion !== VERSION || !UUID.test(saved.projectId)) fail('invalid-enrollment');
+    const saved = (await readJson(locator)).value;
+    if (!object(saved)) fail('invalid-enrollment');
+    if (typeof saved.projectId !== 'string' || !UUID.test(saved.projectId)) fail('invalid-enrollment');
     await directory(path.join(root, 'disabled'));
-    if (await optionalJson(path.join(root, 'disabled', path.basename(locator)))) return null;
+    const disabled = await io.lstat(path.join(root, 'disabled', path.basename(locator))).then(
+      () => true, error => { if (error.code !== 'ENOENT') throw error; return false; });
+    if (disabled && !includeDisabled) return null;
+    const sources = enrollmentSources(saved);
+    if (details) return { projectId: saved.projectId, sources, revision: saved.revision ?? null, disabled };
     return { projectId: saved.projectId };
   } catch (error) {
     if (error.code === 'ENOENT') return null;
@@ -171,7 +193,38 @@ async function projectExists(root, projectId) {
   if (!saved || saved.schemaVersion !== VERSION || saved.projectId !== projectId) fail('unknown-project');
 }
 
-async function enrollInsights(projectRoot, { home, projectId } = {}) {
+async function replaceJson(file, record) {
+  const stage = path.join(path.dirname(file), '.' + randomUUID() + '.stage');
+  const fd = await io.open(stage, 'wx', 0o600);
+  try {
+    try {
+      await fd.writeFile(JSON.stringify(record), 'utf8');
+      await fd.sync();
+    } finally {
+      await fd.close();
+    }
+    await io.rename(stage, file);
+  } finally {
+    await io.unlink(stage).catch(() => {});
+  }
+}
+
+async function withEnrollmentLock(projectRoot, home, action) {
+  const root = dataRoot(home);
+  await directory(path.join(root, 'enrollments'), true);
+  const lock = await enrollmentLocator(projectRoot, root) + '.lock';
+  const fd = await io.open(lock, 'wx', 0o600);
+  try {
+    return await action();
+  } finally {
+    await fd.close();
+    await io.unlink(lock);
+  }
+}
+
+async function enrollInsights(projectRoot, { home, projectId, sources, locked = false } = {}) {
+  if (!locked) return withEnrollmentLock(projectRoot, home, () =>
+    enrollInsights(projectRoot, { home, projectId, sources, locked: true }));
   const root = dataRoot(home);
   await directory(root, true);
   await directory(path.join(root, 'enrollments'), true);
@@ -179,10 +232,20 @@ async function enrollInsights(projectRoot, { home, projectId } = {}) {
   await directory(path.join(root, 'disabled'), true);
   const locator = await enrollmentLocator(projectRoot, root);
   const existing = await optionalJson(locator);
+  const record = (id, flags) => {
+    const result = { schemaVersion: SOURCE_ENROLLMENT_VERSION, projectId: id, revision: randomUUID(),
+      sources: flags ?? { managed: true, codex: false, claude: false, kimi: false } };
+    enrollmentSources(result);
+    return result;
+  };
   if (existing) {
-    if (existing.schemaVersion !== VERSION) fail('invalid-enrollment');
+    enrollmentSources(existing);
     await projectExists(root, existing.projectId);
     if (projectId && existing.projectId !== projectId) fail('project-already-enrolled');
+    // Re-enrollment must never bring back previously disabled observers.
+    if (sources || !(await getEnrollment(projectRoot, { home }))) {
+      await replaceJson(locator, record(existing.projectId, sources));
+    }
     await io.unlink(path.join(root, 'disabled', path.basename(locator))).catch((error) => {
       if (error.code !== 'ENOENT') throw error;
     });
@@ -195,7 +258,7 @@ async function enrollInsights(projectRoot, { home, projectId } = {}) {
     const marker = path.join(root, 'projects', projectId + '.json');
     if (!(await publish(marker, JSON.stringify({ schemaVersion: VERSION, projectId })))) fail('project-id-collision');
   }
-  const published = await publish(locator, JSON.stringify({ schemaVersion: VERSION, projectId }));
+  const published = await publish(locator, JSON.stringify(record(projectId, sources)));
   if (!published) {
     const current = await getEnrollment(projectRoot, { home });
     if (current?.projectId !== projectId) fail('concurrent-enrollment');
@@ -203,9 +266,10 @@ async function enrollInsights(projectRoot, { home, projectId } = {}) {
   return { projectId };
 }
 
-async function disableInsights(projectRoot, { home } = {}) {
+async function disableInsights(projectRoot, { home, locked = false } = {}) {
   const enrollment = await getEnrollment(projectRoot, { home });
   if (!enrollment) return false;
+  if (!locked) return withEnrollmentLock(projectRoot, home, () => disableInsights(projectRoot, { home, locked: true }));
   const root = dataRoot(home);
   const locator = await enrollmentLocator(projectRoot, root);
   return publish(path.join(root, 'disabled', path.basename(locator)), JSON.stringify({ schemaVersion: VERSION }));
@@ -272,9 +336,10 @@ async function readPolicy(root) {
   return { retentionDays, maxBytes };
 }
 
-function cleanObserverPayload(payload, runId, taskId) {
-  if (!object(payload) || payload.adapter !== 'codex-hook' || runId !== null || taskId !== null) fail('invalid-observer-event');
-  return { adapter: 'codex-hook' };
+function cleanObserverPayload(eventType, payload, runId, taskId) {
+  const clean = object(payload) && cleanObserver(eventType, payload);
+  if (!clean || runId !== null || taskId !== null) fail('invalid-observer-event');
+  return clean;
 }
 
 function cleanPayload(eventType, payload, runId, taskId) {
@@ -338,8 +403,8 @@ function recordFor(projectId, raw, observedAt, persisted = false) {
   return {
     schemaVersion: VERSION, eventId, eventType, occurredAt, observedAt, projectId,
     taskId, runId, source, sourceRecordId: sourceHash,
-    ...(observer ? { model: typeof raw.model === 'string' && OBSERVER_MODEL.test(raw.model) ? raw.model : null } : {}),
-    payload: observer ? cleanObserverPayload(payload, runId, taskId) : cleanPayload(eventType, payload, runId, taskId),
+    ...(observer ? { model: observedModel(payload?.adapter, raw.model) } : {}),
+    payload: observer ? cleanObserverPayload(eventType, payload, runId, taskId) : cleanPayload(eventType, payload, runId, taskId),
   };
 }
 
@@ -501,6 +566,51 @@ async function pruneInsights({ home } = {}) {
   return { removed, cutoff };
 }
 
+async function setRetention(retentionDays, { home } = {}) {
+  if (!Number.isInteger(retentionDays) || retentionDays < 1 || retentionDays > 3650) fail('invalid-policy');
+  const root = dataRoot(home);
+  await directory(root, true);
+  const policy = { ...await readPolicy(root), retentionDays };
+  await replaceJson(path.join(root, 'policy.json'), policy);
+  return policy;
+}
+
+// Keep project identity, preferences and operational records. Records we
+// cannot attribute safely are never removed by a project-scoped request.
+async function deleteInsights(project, confirmation, { home } = {}) {
+  const root = dataRoot(home);
+  const saved = await getEnrollment(project, { home, includeDisabled: true, details: true });
+  if (!saved || confirmation !== saved.projectId) fail('confirm-project-id');
+  if (!saved.disabled) fail('disable-before-delete');
+  const locators = path.join(root, 'enrollments');
+  for await (const entry of await io.opendir(locators)) {
+    if (!eventName(entry.name)) continue;
+    const locator = (await readJson(path.join(locators, entry.name))).value;
+    if (locator?.projectId !== confirmation) continue;
+    const marker = await optionalJson(path.join(root, 'disabled', entry.name));
+    if (marker?.schemaVersion !== VERSION) fail('disable-before-delete');
+  }
+  let removed = 0;
+  let unreadable = 0;
+  await eachShard(root, async dir => {
+    for await (const entry of await io.opendir(dir)) {
+      if (!entry.isFile() || !eventName(entry.name)) continue;
+      const file = path.join(dir, entry.name);
+      let record;
+      try {
+        record = await storedRecord(file);
+      } catch {
+        unreadable++;
+        continue;
+      }
+      if (record.event.projectId !== confirmation) continue;
+      await io.unlink(file);
+      removed++;
+    }
+  });
+  return { removed, unreadable };
+}
+
 function trackingBacklog(backlogPath, tasks) {
   if (path.basename(backlogPath) !== 'backlog.md') return null;
   const doc = path.dirname(backlogPath);
@@ -564,9 +674,9 @@ function observeInsights(project, records) {
     return;
   }
   pending++;
-  queue = queue.then(() => getEnrollment(project))
+  queue = queue.then(() => getEnrollment(project, { details: true }))
     .then((enrollment) => {
-      if (!enrollment) return;
+      if (!enrollment?.sources.managed) return;
       return ingestInsights(enrollment.projectId, records.map((record) => ({ ...record, source: 'live' })));
     })
     .catch((error) => noteDrop(error.insightsReason ?? 'store-unavailable', records.length))
@@ -583,7 +693,7 @@ function observeTaskFact(project, eventType, taskId, payload = {}) {
 }
 
 module.exports = {
-  dataRoot, enrollInsights, disableInsights, getEnrollment, listInsightsProjects,
-  bindInsightsAlias, verifyInsightsAlias,
+  dataRoot, enrollInsights, disableInsights, getEnrollment, listInsightsProjects, withEnrollmentLock,
+  bindInsightsAlias, verifyInsightsAlias, setRetention, deleteInsights,
   ingestInsights, readInsights, pruneInsights, trackingBacklog, observeBacklog, observeInsights, insightsRunId, observeTaskFact,
 };

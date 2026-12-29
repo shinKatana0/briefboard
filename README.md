@@ -41,7 +41,15 @@ Install and sign in to each CLI separately. Open **Agents**, select a worker and
 
 - **Attention** brings requests for a decision together. Open one to see what the agent needs from you.
 - **Storage** shows free space and can measure folders you select. Cleanup requires separate permission.
-- **[Insights](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/insights.en.md)** tracks attempts across projects you enroll. Optional Codex Desktop and CLI hooks can record sessions outside the board after you approve them. Direct Claude and Kimi observation is unavailable. Missing usage and cost stay unknown.
+- **[Insights](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/insights.en.md)** Compare managed runs with sessions you open directly in Codex, Claude Code or Kimi CLI. Check which sessions reported a model, duration or token counts before comparing them.
+
+### Your development activity belongs to you.
+
+- No BriefBoard account required. No usage analytics sent to BriefBoard.
+- No automatic agent monitoring. Choose each source separately for each project.
+- Optional analytics stay local. Insights stores no prompts or source code.
+
+Read [what stays on disk and how to remove it](https://github.com/shinKatana0/briefboard/blob/main/PRIVACY.md). Agent providers may process code and charge for requests.
 
 Tasks and briefs are Markdown in `doc/`. Keep session logs in `.briefboard/` private. Optional analytics live in `~/.briefboard/insights-v1` by default. The board runs locally without a hosted service. Windows and Linux are tested. macOS is unverified.
 
@@ -197,6 +205,10 @@ briefboard insights status [--project PATH]
 briefboard insights import [--project PATH] [--utc-offset OFFSET] [--apply]
 briefboard insights disable [--project PATH]
 briefboard insights alias --name NAME
+briefboard insights consent [--project PATH] [--enable SOURCE | --disable SOURCE]
+briefboard insights hooks <status|install|remove> <codex|claude|kimi>
+briefboard insights retention --days N
+briefboard insights delete --confirm PROJECT_ID [--project PATH]
 briefboard insights prune
 briefboard init
 briefboard update [--apply] [--force]
