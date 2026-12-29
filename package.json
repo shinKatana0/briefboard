@@ -1,7 +1,7 @@
 {
   "name": "briefboard",
-  "version": "0.7.1",
-  "description": "Lightweight kanban board + CLI for coding agents: backlog, briefs, and a review/merge workflow they must follow.",
+  "version": "0.8.0",
+  "description": "A local board for AI coding agents. Track tasks, run Codex, Claude Code or Kimi in your Git project, and review changes before merging.",
   "license": "MIT",
   "author": "briefboard contributors",
   "keywords": [
@@ -32,6 +32,7 @@
     "ui",
     "agents",
     "bin",
+    "doc/producer-contract.md",
     "AGENTS.md",
     "CLAUDE.md",
     "README.md",

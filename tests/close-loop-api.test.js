@@ -19,7 +19,7 @@ const path = require('node:path');
 const { fetch } = require('./helpers/bounded.js');
 const { readJson, answerOf } = require('./helpers/response.js');
 const { startBoard } = require('./helpers/board.js');
-const { parseBacklog } = require('../server/parser.js');
+const { parseBacklog, reworkRound } = require('../server/parser.js');
 const { removeTree } = require('./helpers/rm.js');
 const { tempDir } = require('./helpers/tmp.js');
 const timing = require('./helpers/timing.js');
@@ -88,6 +88,16 @@ function makeProject() {
   // Not `git init -b main`: that flag is younger than some of the git versions
   // this suite may meet, and the branch name is asserted below.
   git(['branch', '-M', 'main'], root);
+  return root;
+}
+
+// The same project without `git init`: a briefboard project that is not a git
+// working tree, which is a legitimate one and has to stay usable (T-0389).
+function makeBareProject() {
+  const root = fs.realpathSync(tempDir('briefboard-close-loop-bare-'));
+  activeRoots.push(root);
+  fs.mkdirSync(path.join(root, 'doc'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'doc', 'backlog.md'), backlog());
   return root;
 }
 
@@ -202,11 +212,7 @@ describe('GET /api/git/:id', () => {
   });
 
   it('says the project is not a git working tree instead of failing', async () => {
-    const root = fs.realpathSync(tempDir('briefboard-close-loop-bare-'));
-    activeRoots.push(root);
-    fs.mkdirSync(path.join(root, 'doc'), { recursive: true });
-    fs.writeFileSync(path.join(root, 'doc', 'backlog.md'), backlog());
-    const server = await startServer(root);
+    const server = await startServer(makeBareProject());
     const data = await readJson(await gitState(server, 'T-0014'));
     assert.strictEqual(data.git, 'not-a-repo', answerOf(data));
   });
@@ -240,9 +246,35 @@ describe('POST /api/task/:id/done', () => {
     const server = await startServer(root);
     const data = await readJson(await post(server, 'T-0014', 'done'));
     assert.strictEqual(data.status, 'done', answerOf(data));
+    // What the acceptance rested on, in the answer (T-0389). This is the only
+    // value that says a branch was verified, and the whole point of the field is
+    // that the answers below say something else.
+    assert.strictEqual(data.mergeCheck, 'merged', answerOf(data));
     const task = taskIn(root, 'T-0014');
     assert.strictEqual(task.status, 'done');
     assert.match(task.closed, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/);
+  });
+
+  // T-0348. Accepting is an exit from review, and stamping it is what makes the
+  // record readable at all: `- reworked: 0` says "accepted the first time",
+  // where an absent line is indistinguishable from a backlog written before the
+  // field existed. Drop this stamp and the field records only the cards that
+  // WERE sent back — the half nobody was ever in doubt about.
+  it('stamps the round count it was accepted on, so 0 is a statement (T-0348)', async () => {
+    const root = makeProject();
+    makeWorkerBranch(root, 'T-0014');
+    mergeBranch(root, 'task/T-0014');
+    const server = await startServer(root);
+    assert.strictEqual(taskIn(root, 'T-0014').reworked, null, 'nothing recorded before it moves');
+
+    await readJson(await post(server, 'T-0014', 'done'));
+
+    assert.strictEqual(taskIn(root, 'T-0014').reworked, 0);
+    assert.strictEqual(
+      reworkRound(taskIn(root, 'T-0014')),
+      1,
+      'and a card accepted first time is on round 1, whatever its verdicts look like'
+    );
   });
 
   it('accepts a task nobody branched for: there is nothing to check', async () => {
@@ -250,6 +282,7 @@ describe('POST /api/task/:id/done', () => {
     const server = await startServer(root);
     const data = await readJson(await post(server, 'T-0014', 'done'));
     assert.strictEqual(data.status, 'done', answerOf(data));
+    assert.strictEqual(data.mergeCheck, 'no-branch', answerOf(data));
   });
 
   it('accepts when two branches match: the ambiguity is the board\'s, not the human\'s', async () => {
@@ -259,6 +292,107 @@ describe('POST /api/task/:id/done', () => {
     const server = await startServer(root);
     const data = await readJson(await post(server, 'T-0014', 'done'));
     assert.strictEqual(data.status, 'done', answerOf(data));
+    assert.strictEqual(data.mergeCheck, 'ambiguous-branch', answerOf(data));
+  });
+
+  // ---------- git could not be asked at all (T-0389) ----------
+  //
+  // `inspect()` reports `branch: null, merged: null` for every one of these, so
+  // the gate that reads only `merged === false` was unreachable and all of them
+  // were accepted with an answer indistinguishable from a verified merge. Which
+  // of them accepts is the split: a project that HAS no git is a fact that will
+  // read the same in a second's time, while a check that FAILED may not, and
+  // `done` is terminal.
+
+  it('accepts in a project that is not a git repository, and says no merge was checked', async () => {
+    const root = makeBareProject();
+    const server = await startServer(root);
+    const data = await readJson(await post(server, 'T-0014', 'done'));
+    assert.strictEqual(data.status, 'done', answerOf(data));
+    // The board must stay usable for a project that keeps no git at all: a
+    // refusal here would put `done` out of reach for the whole project.
+    assert.strictEqual(data.mergeCheck, 'not-a-repo', answerOf(data));
+    assert.strictEqual(taskIn(root, 'T-0014').status, 'done');
+  });
+
+  it('accepts with no git on the machine, and says no merge was checked', async () => {
+    const root = makeProject();
+    // Both spellings, because Windows environments carry `Path` and POSIX ones
+    // `PATH`, and the board resolves `git` through whichever it is given. An
+    // absent variable is not the same staging: with none at all the spawn falls
+    // back to the parent process's own PATH and finds git after all (measured).
+    const server = await startServer(root, { PATH: '', Path: '' });
+    const state = await readJson(await gitState(server, 'T-0014'));
+    assert.strictEqual(state.git, 'no-git', answerOf(state));
+
+    const data = await readJson(await post(server, 'T-0014', 'done'));
+    assert.strictEqual(data.status, 'done', answerOf(data));
+    assert.strictEqual(data.mergeCheck, 'no-git', answerOf(data));
+    assert.strictEqual(taskIn(root, 'T-0014').status, 'done');
+  });
+
+  it('refuses when git answered and the merge question did not, and not as `not-merged`', async () => {
+    const root = makeProject();
+    makeWorkerBranch(root, 'T-0014');
+    // An unborn HEAD: the branch is there and has commits, and there is no HEAD
+    // to compare it against, so `merge-base --is-ancestor` fails with 128 rather
+    // than with the exit code that means "HEAD does not contain it". `merged`
+    // stays null — which is what a task nobody branched for looks like — and the
+    // card used to be accepted as merge-verified on it.
+    git(['checkout', '--orphan', 'fresh'], root);
+    const server = await startServer(root);
+    const state = await readJson(await gitState(server, 'T-0014'));
+    assert.strictEqual(state.git, 'ok', answerOf(state));
+    assert.strictEqual(state.branch, 'task/T-0014', answerOf(state));
+    assert.strictEqual(state.merged, null, answerOf(state));
+
+    const res = await post(server, 'T-0014', 'done');
+    const data = await readJson(res);
+    assert.strictEqual(res.status, 409, answerOf(data));
+    assert.strictEqual(data.reason, 'check-failed', answerOf(data));
+    // A caller that reads only `reason` must not be sent looking for a branch to
+    // merge: nothing here says the branch is unmerged (PROTOCOL §3.6).
+    assert.notStrictEqual(data.reason, 'not-merged', answerOf(data));
+    assert.strictEqual(taskIn(root, 'T-0014').status, 'review', 'and the verdict is not recorded');
+  });
+
+  // T-0389, and the same shape as the T-0317 block below: no HTTP request in
+  // this file can reach a `timeout`, because the board builds its git ops on the
+  // real `git` and a staged one would spend the real INSPECT_BUDGET_MS — 14s of
+  // the 20s a client here waits. What can be checked from here is that the
+  // endpoint has words for the reason the layer under it really produces, and
+  // that those words are not another refusal's. tests/merge-check.test.js
+  // asserts the rule itself, over a state a real `inspect()` timed out into.
+  describe('a merge check that never came back (T-0389)', () => {
+    const table = () => {
+      const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'server.js'), 'utf8');
+      const block = /const ACCEPT_REFUSAL = \{[\s\S]*?\n\};/.exec(src);
+      assert.ok(block, 'server.js must keep a table of what a refused acceptance is called');
+      return new Function(`${block[0]}\nreturn ACCEPT_REFUSAL;`)();
+    };
+
+    it('is refused in words of its own, and they do not send anyone off to merge a branch', async () => {
+      const { createGitOps } = require('../server/git.js');
+      const { mergeCheck } = require('../server/closing.js');
+      const project = tempDir('briefboard-accept-timeout-');
+      fs.writeFileSync(path.join(project, 'for-each-ref'), 'setInterval(() => {}, 1000);\n');
+      const state = await createGitOps({
+        project,
+        git: process.execPath,
+        inspectBudgetMs: 50,
+      }).inspect('T-0014');
+
+      const check = mergeCheck(state);
+      assert.strictEqual(check.accept, false, JSON.stringify(state));
+      assert.strictEqual(check.reason, 'timeout', JSON.stringify(check));
+      const say = table()[check.reason];
+      assert.ok(say, `the endpoint answers a ${check.reason} with a fallback that says nothing`);
+      const words = say(state);
+      assert.match(words, /did not answer/i);
+      // The message a `not-merged` gets is "merge it first", and there is no
+      // branch here to merge: nobody managed to ask.
+      assert.doesNotMatch(words, /merge it first/i, 'git said nothing; it did not say no');
+    });
   });
 
   it('refuses a task that is not in review', async () => {
@@ -370,6 +504,49 @@ describe('POST /api/task/:id/remove-worktree', () => {
     const data = await readJson(res);
     assert.strictEqual(res.status, 404, answerOf(data));
     assert.strictEqual(data.reason, 'no-worktree', answerOf(data));
+  });
+
+  // T-0317. The endpoint translates `removeWorktree`'s reason into words, and it
+  // had no words for `timeout`: a git call that never came back arrived as "the
+  // worktree was not removed" — the fallback — while the card's own fallback
+  // said git refused. It refused nothing.
+  //
+  // The reason is not typed in here: it is produced, by a git that never answers,
+  // so what is checked is that the endpoint has words for what the layer under it
+  // actually returns. The table is read out of server/server.js because that file
+  // is a program and not a module — requiring it starts a board — and no HTTP
+  // request in this file can reach a timeout, since the board builds its git ops
+  // on the real `git`.
+  describe('a git call that never came back (T-0317)', () => {
+    const table = () => {
+      const src = fs.readFileSync(path.join(__dirname, '..', 'server', 'server.js'), 'utf8');
+      const block = /const REMOVE_REFUSAL = \{[\s\S]*?\n\};/.exec(src);
+      assert.ok(block, 'server.js must keep a table of what a refused removal is called');
+      return new Function(`${block[0]}\nreturn REMOVE_REFUSAL;`)();
+    };
+
+    // A `git` that is node, in a project whose `for-each-ref` is a script that
+    // never exits — the fixture tests/git-budget.test.js is built on (T-0312).
+    async function refusedRemoval() {
+      const { createGitOps } = require('../server/git.js');
+      const project = tempDir('briefboard-remove-timeout-');
+      fs.writeFileSync(path.join(project, 'for-each-ref'), 'setInterval(() => {}, 1000);\n');
+      return createGitOps({ project, git: process.execPath, removeBudgetMs: 50 }).removeWorktree('T-0014');
+    }
+
+    it('is a reason the endpoint has words for, and they are not a refusal', async () => {
+      const result = await refusedRemoval();
+      assert.strictEqual(result.reason, 'timeout', JSON.stringify(result));
+      const words = table()[result.reason];
+      assert.ok(words, `the endpoint answers a ${result.reason} with a fallback that says nothing`);
+      assert.match(words, /did not answer/i);
+      assert.doesNotMatch(words, /refus/i, 'git said nothing; it did not say no');
+    });
+
+    it('and the detail it comes with names the outstanding call', async () => {
+      const result = await refusedRemoval();
+      assert.match(result.detail, /git for-each-ref did not answer in \d+ms/, JSON.stringify(result));
+    });
   });
 
   it('refuses while a session is running: the review session reads that tree', async () => {

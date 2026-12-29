@@ -858,7 +858,7 @@ describe('XLSX export', () => {
       assert.ok(sheet.includes('Обычная'), 'worksheet keeps cyrillic text');
       assert.ok(sheet.includes('タスク'), 'worksheet keeps japanese text');
       assert.ok(sheet.includes('&amp;'), 'worksheet escapes ampersand');
-      assert.ok(!sheet.includes(''), 'worksheet strips invalid control chars');
+      assert.ok(!sheet.includes('\u0007'), 'worksheet strips invalid control chars');
     } catch (err) {
       // No PowerShell (non-Windows CI etc.) — the structural checks above
       // already validated the archive; skip this environment-specific one.
@@ -3576,7 +3576,8 @@ describe('the answer form in the task dialog', () => {
   const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
   it('the form strings exist and differ in all three languages', () => {
-    const KEYS = ['answer_title', 'answer_label', 'answer_hint', 'answer_restart', 'answer_send', 'answer_required', 'answer_failed'];
+    const KEYS = ['answer_title', 'answer_label', 'answer_hint', 'answer_restart', 'answer_send',
+      'answer_required', 'answer_failed', 'answer_no_session', 'answer_why_no_branch'];
     const { result } = run(`(function () {
       var out = {};
       ['en', 'ru', 'ja'].forEach(function (l) {
@@ -3708,6 +3709,80 @@ describe('the answer form in the task dialog', () => {
     assert.strictEqual(state.error, 'Failed to save the answer');
     assert.strictEqual(state.text, 'Offline answer.');
     assert.strictEqual(state.open, 1);
+  });
+
+  // ---------- a restart that started nothing (T-0393) ----------
+  //
+  // The server saves the answer and refuses the dispatch in the same 200, so the
+  // only place the refusal can be met is here. A person who is not told goes
+  // looking for a session that never began — and the commonest reason for it,
+  // `no-branch`, means the work they think is being carried on is not there.
+  it('a refused restart is said out loud, in words the board owns', async () => {
+    const sandbox = openDialog('T-0001', "tasks[0].status = 'in_progress';");
+    sandbox.alertCalls.length = 0;
+    sandbox.fetchResponse = {
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ ok: true, answered: true, session: 'no-branch', reason: 'no-branch' }),
+    };
+    sandbox.probeType('The second schema.', true);
+    await sandbox.probeSubmit();
+    await flush();
+
+    assert.strictEqual(sandbox.alertCalls.length, 1, 'the refusal must reach the person');
+    const said = sandbox.alertCalls[0];
+    assert.ok(said.includes('The answer was saved'), `the saved half is missing: ${said}`);
+    assert.ok(said.includes('no branch'), `the refused half is missing: ${said}`);
+    assert.ok(!said.includes('no-branch'), `the raw class leaked into the sentence: ${said}`);
+    // The answer IS saved, so the form has nothing left to hold.
+    assert.strictEqual(sandbox.probe().open, 0, 'the dialog still closes');
+  });
+
+  it('the same refusal follows the UI language', async () => {
+    const sandbox = openDialog('T-0001', "tasks[0].status = 'in_progress'; lang = 'ru';");
+    sandbox.alertCalls.length = 0;
+    sandbox.fetchResponse = {
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ ok: true, answered: true, session: 'no-branch' }),
+    };
+    sandbox.probeType('Второй.', true);
+    await sandbox.probeSubmit();
+    await flush();
+    assert.ok(sandbox.alertCalls[0].includes('Ответ сохранён'), sandbox.alertCalls[0]);
+    assert.ok(!sandbox.alertCalls[0].includes('The answer was saved'), sandbox.alertCalls[0]);
+  });
+
+  // A class the board has no words for is still better said than swallowed: the
+  // point is that the click did not do what it looked like it did.
+  it('a class with no words of its own is reported as the server named it', async () => {
+    const sandbox = openDialog('T-0001', "tasks[0].status = 'in_progress';");
+    sandbox.alertCalls.length = 0;
+    sandbox.fetchResponse = {
+      ok: true,
+      status: 200,
+      json: () => Promise.resolve({ ok: true, answered: true, session: 'setup-failed' }),
+    };
+    sandbox.probeType('Anything.', true);
+    await sandbox.probeSubmit();
+    await flush();
+    assert.strictEqual(sandbox.alertCalls.length, 1);
+    assert.ok(sandbox.alertCalls[0].includes('setup-failed'), sandbox.alertCalls[0]);
+  });
+
+  // The other side of the same line, and what keeps it from becoming an alert on
+  // every answer: a dispatch that happened says nothing at all.
+  it('a started session raises nothing, and neither does an answer without a restart', async () => {
+    for (const body of [{ ok: true, answered: true, session: 'started' }, { ok: true, answered: true }]) {
+      const sandbox = openDialog('T-0001', "tasks[0].status = 'in_progress';");
+      sandbox.alertCalls.length = 0;
+      sandbox.fetchResponse = { ok: true, status: 200, json: () => Promise.resolve(body) };
+      sandbox.probeType('Fine.', true);
+      await sandbox.probeSubmit();
+      await flush();
+      assert.deepStrictEqual(sandbox.alertCalls, [], JSON.stringify(body));
+      assert.strictEqual(sandbox.probe().open, 0);
+    }
   });
 });
 
@@ -4831,6 +4906,220 @@ describe('the tab icon', () => {
     assert.ok(
       !iconHref().includes('#'),
       'write the colours as %23RRGGBB - a raw # ends the data URI',
+    );
+  });
+});
+
+// =====================================================================
+// the rework round on the card (T-0343)
+// =====================================================================
+//
+// `round` is derived by the server and sent only when it is greater than 1, so
+// the board displays it and decides nothing. Both halves are asserted: the card
+// that went back shows it, and the card that did not is unchanged.
+describe('the round marker (T-0343)', () => {
+  const ROUND_TASKS = `[
+    { id: 'T-0001', type: 'feature', status: 'in_progress', priority: 'Major', created: '2026-01-01', closed: '', briefs: [], depends: [], blockedBy: [], round: 3, title: 'Third time', description: '' },
+    { id: 'T-0002', type: 'feature', status: 'in_progress', priority: 'Major', created: '2026-01-02', closed: '', briefs: [], depends: [], blockedBy: [], title: 'First time', description: '' }
+  ]`;
+
+  function cards(extra) {
+    return run(`(function () {
+      tasks = ${ROUND_TASKS};
+      typeFilter = 'all'; searchQuery = ''; priorityFilter = new Set(); lang = 'en';
+      ${extra || ''}
+      render();
+      function card(id) {
+        return scrollContainers['in_progress'].children.filter(function (c) { return c.dataset.id === id; })[0];
+      }
+      return { many: card('T-0001').innerHTML, once: card('T-0002').innerHTML };
+    })()`);
+  }
+
+  it('the marker strings exist and differ in all three languages', () => {
+    const { result } = run(`(function () {
+      var out = {};
+      ['en', 'ru', 'ja'].forEach(function (l) {
+        lang = l;
+        out[l] = [tFill('round_label', { round: 3 }), t('round_hint')];
+      });
+      return out;
+    })()`);
+    assert.strictEqual(result.en[0], 'round 3');
+    assert.notDeepStrictEqual(result.ru, result.en);
+    assert.notDeepStrictEqual(result.ja, result.en);
+    for (const l of ['en', 'ru', 'ja']) {
+      assert.ok(result[l][0].includes('3'), `round_label (${l}) must carry the number`);
+      assert.ok(result[l][1].length > result[l][0].length, `round_hint (${l}) must explain the marker`);
+    }
+  });
+
+  it('only the card past its first round carries the marker', () => {
+    const { result } = cards();
+    assert.ok(result.many.includes('round-flag'));
+    assert.ok(result.many.includes('round 3'));
+    // The half that is easy to forget: a card that never went back has to look
+    // exactly as it did before this marker existed.
+    assert.ok(!result.once.includes('round-flag'), 'a card on round 1 gained a marker');
+    assert.ok(!result.once.includes('round'), 'a card on round 1 mentions the round at all');
+  });
+
+  // A number the server never sends, or sends as 1, is round 1. Absent means one.
+  it('round 1 and a missing round are the same card', () => {
+    const { result } = run(`(function () {
+      tasks = ${ROUND_TASKS};
+      tasks[0].round = 1;
+      typeFilter = 'all'; searchQuery = ''; priorityFilter = new Set(); lang = 'en';
+      render();
+      function card(id) {
+        return scrollContainers['in_progress'].children.filter(function (c) { return c.dataset.id === id; })[0];
+      }
+      return { explicitOne: card('T-0001').innerHTML, absent: card('T-0002').innerHTML };
+    })()`);
+    assert.ok(!result.explicitOne.includes('round-flag'));
+    assert.ok(!result.absent.includes('round-flag'));
+  });
+
+  it('the marker follows the UI language', () => {
+    const { result } = cards("lang = 'ru';");
+    assert.ok(result.many.includes('круг 3'));
+    assert.ok(!result.many.includes('round 3'));
+  });
+
+  // The board is repainted from a signature, and a verdict written while the
+  // card sits in `review` moves the round and nothing else about the task. Left
+  // out of cardSig the marker would wait for a page reload — the mistake T-0083
+  // and T-0087 each made once already.
+  it('it is part of cardSig, so a new round repaints the card', () => {
+    const { result } = run(`(function () {
+      tasks = ${ROUND_TASKS};
+      typeFilter = 'all'; searchQuery = ''; priorityFilter = new Set(); lang = 'en';
+      render();
+      function card(id) {
+        return scrollContainers['in_progress'].children.filter(function (c) { return c.dataset.id === id; })[0];
+      }
+      var before = card('T-0002').innerHTML;
+      tasks[1].round = 2;           // the reviewer's verdict lands
+      render();                     // nothing else about the task changed
+      return { markedBefore: before.indexOf('round-flag') !== -1,
+               markedAfter: card('T-0002').innerHTML.indexOf('round-flag') !== -1 };
+    })()`);
+    assert.strictEqual(result.markedBefore, false);
+    assert.strictEqual(result.markedAfter, true, 'the round is not in cardSig: the card never repainted');
+  });
+});
+
+// =====================================================================
+// what the card says was spent (T-0344)
+// =====================================================================
+//
+// `startedAt` and `endedAt` were both recorded and the difference reached the
+// dialog's cost block (T-0116) but never the card. Totalled over every session,
+// because a figure covering only the last round hides the expensive cards.
+describe('the spent figure on the card (T-0344)', () => {
+  const COST_TASKS = `[
+    { id: 'T-0001', type: 'feature', status: 'in_progress', priority: 'Major', created: '2026-01-01', closed: '', briefs: [], depends: [], blockedBy: [], title: 'Ran three times', description: '' },
+    { id: 'T-0002', type: 'feature', status: 'in_progress', priority: 'Major', created: '2026-01-02', closed: '', briefs: [], depends: [], blockedBy: [], title: 'Never ran', description: '' }
+  ]`;
+
+  // Three finished runs: 60 + 30 + 10 minutes. The board's own summary shape.
+  const COSTS = `{
+    'T-0001': { id: 'T-0001', sessions: 3, running: false, dropped: 0, complete: true, tokens: null, tokenSessions: 0, durationMs: 6000000, entries: [
+      { kind: 'worker', outcome: 'ended', startedAt: '2026-01-01T00:00:00.000Z', endedAt: '2026-01-01T01:00:00.000Z', durationMs: 3600000, running: false, exitCode: 0, tokens: null },
+      { kind: 'worker', outcome: 'ended', startedAt: '2026-01-02T00:00:00.000Z', endedAt: '2026-01-02T00:30:00.000Z', durationMs: 1800000, running: false, exitCode: 0, tokens: null },
+      { kind: 'worker', outcome: 'ended', startedAt: '2026-01-03T00:00:00.000Z', endedAt: '2026-01-03T00:10:00.000Z', durationMs: 600000, running: false, exitCode: 0, tokens: null }
+    ] }
+  }`;
+
+  function cards(extra) {
+    return run(`(function () {
+      tasks = ${COST_TASKS};
+      costsById = new Map(Object.entries(${COSTS}));
+      typeFilter = 'all'; searchQuery = ''; priorityFilter = new Set(); lang = 'en';
+      ${extra || ''}
+      render();
+      function card(id) {
+        return scrollContainers['in_progress'].children.filter(function (c) { return c.dataset.id === id; })[0];
+      }
+      return { ran: card('T-0001').innerHTML, never: card('T-0002').innerHTML };
+    })()`);
+  }
+
+  // The decision this card settled, asserted on the rendered card: 1h 40m is the
+  // SUM of the three runs. The last run alone is 10m, and the longest is 1h — a
+  // card reporting either of those would pass a weaker test.
+  it('the card shows the total across every session, not the last one', () => {
+    const { result } = cards();
+    assert.ok(result.ran.includes('spent'), result.ran);
+    assert.ok(result.ran.includes('1h 40m'), `expected the 60+30+10 total: ${result.ran}`);
+    assert.ok(!result.ran.includes('10m 0s'), 'the card is showing the last run, not the total');
+  });
+
+  // The foot row wraps, and a duration broken after the "1h" reads as two
+  // different numbers — measured on a 1400px board, where the break landed
+  // exactly there. Pinned so a later edit cannot quietly put a plain space back.
+  it('the duration cannot be broken across two lines', () => {
+    const { result } = cards();
+    assert.ok(!result.ran.includes('1h 40m'), 'a plain space is back: the duration will wrap');
+    assert.ok(result.ran.includes('1h 40m'));
+  });
+
+  it('a task no session ever ran on says nothing at all', () => {
+    const { result } = cards();
+    assert.ok(!result.never.includes('spent'), 'a task with no sessions gained a duration');
+  });
+
+  // A running session's total is still growing, and the card says so rather
+  // than presenting a partial figure as final.
+  it('a running session marks the total as partial', () => {
+    const { result } = cards(
+      "costsById.get('T-0001').running = true; costsById.get('T-0001').entries[2].running = true;"
+    );
+    assert.ok(/1h 40m\+|\dm\+|\dh \d+m\+/.test(result.ran), `expected a + on a growing total: ${result.ran}`);
+  });
+
+  it('the label follows the UI language', () => {
+    const { result } = cards("lang = 'ru';");
+    assert.ok(result.ran.includes('потрачено'), result.ran);
+    assert.ok(!result.ran.includes('spent'));
+  });
+
+  // Duration is a measurement, not a budget: no threshold, no colour, nothing
+  // that reads as too much. A card that ran for a week draws the same markup as
+  // one that ran for a minute.
+  it('a very long total is drawn exactly like a short one', () => {
+    const { result } = run(`(function () {
+      tasks = ${COST_TASKS};
+      var long = { id: 'T-0001', sessions: 1, running: false, dropped: 0, complete: true, tokens: null, tokenSessions: 0, durationMs: 604800000, entries: [
+        { kind: 'worker', outcome: 'ended', startedAt: '2026-01-01T00:00:00.000Z', endedAt: '2026-01-08T00:00:00.000Z', durationMs: 604800000, running: false, exitCode: 0, tokens: null }
+      ] };
+      var short = JSON.parse(JSON.stringify(long));
+      short.id = 'T-0002';
+      short.durationMs = 60000; short.entries[0].durationMs = 60000;
+      short.entries[0].endedAt = '2026-01-01T00:01:00.000Z';
+      costsById = new Map([['T-0001', long], ['T-0002', short]]);
+      typeFilter = 'all'; searchQuery = ''; priorityFilter = new Set(); lang = 'en';
+      render();
+      function card(id) {
+        return scrollContainers['in_progress'].children.filter(function (c) { return c.dataset.id === id; })[0];
+      }
+      return { week: card('T-0001').innerHTML, minute: card('T-0002').innerHTML };
+    })()`);
+    // Everything that legitimately differs between the two fixture cards — the
+    // id, the title, the created date — is normalised away, so what remains to
+    // compare is how the duration itself is drawn.
+    const strip = (html, id, title, created) =>
+      html
+        // \s covers the U+00A0 the card joins its durations on.
+        .replace(/\d+h\s\d+m|\d+m\s\d+s|\d+s/g, 'DURATION')
+        .replace(new RegExp(id, 'g'), 'X')
+        .replace(new RegExp(title, 'g'), 'X')
+        .replace(new RegExp(created, 'g'), 'DATE');
+    assert.match(result.week, /168h\s0m/, result.week);
+    assert.strictEqual(
+      strip(result.week, 'T-0001', 'Ran three times', '2026-01-01'),
+      strip(result.minute, 'T-0002', 'Never ran', '2026-01-02'),
+      'a long duration is styled differently from a short one: that is a budget, not a measurement'
     );
   });
 });

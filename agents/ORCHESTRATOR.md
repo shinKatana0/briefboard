@@ -101,6 +101,28 @@ Two agents committing to one `task/T-NNNN` branch produce a result nobody can re
 untangling it is manual work. Wait for that session to finish, or stop it from the board,
 and only then decide.
 
+**A task listed as `running` that nothing is running.** A session record names the board
+that started it by pid, and the OS hands a pid on. If that pid is alive in somebody else's
+hands and the board's identity token cannot say whose — a record from before the token
+existed, an unreadable `BRIEFBOARD_HOME`, a machine whose process table will not be read —
+the record stays `running` for ever. Nothing clears it by itself, deliberately: a record
+wrongly called stale is how a second agent is sent onto a branch that already has one.
+
+That one is yours to decide, and there is a command for it rather than an edit of
+`.briefboard/sessions/registry.json`:
+
+```bash
+AGENTBOARD_ROOT=/path/to/shared/checkout node tools/task.mjs release-session T-0007
+```
+
+It prints what it would release — the board pid the record claims, what the token said and
+why it could not decide, and the log — and writes nothing. Read that, satisfy yourself that
+no agent is running, and repeat it with `--confirm`. It refuses outright when the token
+says the board IS alive, and it deletes nothing: the record ends as `interrupted`, so
+`sessions` still shows the run that happened. Never confirm it to make a card look tidy —
+the whole reason the record is still there is that the machine cannot tell whether an agent
+is at work on that branch, and you are the one saying it is not.
+
 A session listed as `interrupted` is not running: it went down with the board that started
 it, and nothing was restarted. Read its log (the last column of the output) to see how far
 it got, then treat the task as you would any other — hand it to a worker, or put one back
@@ -135,8 +157,63 @@ When the worker moves a task to `review`:
 - review and tests passed, branch merged into main →
   `node tools/task.mjs status T-0007 done`.
 
+**The review record.** A status says the card was accepted; it cannot say *which* criterion
+was satisfied, which was not, and what any of that rested on. Read the record before you
+accept — `node tools/task.mjs review-record T-0007` names the criteria with no row, the
+verdicts resting on no evidence at all, and the rows gone stale under a brief edited after
+they were written. One command, the same discipline as `sessions` before a dispatch. Then
+write rows where they are worth writing:
+
+```bash
+node tools/task.mjs review-record T-0007 --criterion 3 --verdict insufficient-evidence \
+  --reasoning "The report claims the suite is green and names no run." \
+  --evidence report:T-0007
+```
+
+A verdict is one of `satisfied`, `not-satisfied`, `insufficient-evidence` — the third is the
+one a prose verdict has never been able to express. Evidence is a typed reference to
+something briefboard already holds, and **the epistemic class comes with the type**: `report`
+and `user` are REPORTED, `session`, `git` and `artifact` are OBSERVED, `ai` is AI_INFERRED.
+There is no field in which a reviewer could promote a REPORTED thing to an OBSERVED one, and
+that is the property the whole record rests on. The format is in `agents/PROTOCOL.md`; where
+it and this section disagree, the format wins and this text is the one that is wrong.
+
+**A reviewer that did no per-criterion work writes nothing.** The read then says `T-0007 has
+NO review record`, which is true and is exactly the visibility the record was built for.
+Writing `insufficient-evidence` on every row in order to have a record is worse than having
+none: it makes the absence unmeasurable. The record is offered, not required — `done` is not
+gated on it, and a card accepted with no rows is accepted.
+
 **Raising a deadline** is allowed only if "what do we stop noticing?" answers "nothing": a
 measured number bounding an outside circumstance, never one that buys a green test (T-0138).
+
+**Your verification run needs no check before it, and neither does a worker's.** Since
+T-0428 a full suite takes the machine's turn by itself and a second run waits, so there is
+nothing to look for first — start the run. **Do not put the old convention back into a
+dispatch prompt**: telling a worker to check `Get-Process node` for a running `test-run.mjs`
+and wait rather than race is wrong in both directions, because a process listing answers
+about the past. It makes a worker wait for a run that ended a second before it looked, and
+tells it the machine is free when a run is about to start a second after.
+
+What you and your workers will see instead is a notice, repeated every fifteen seconds and
+naming the pid it waits for:
+
+```
+briefboard: waiting for the full test run already in flight on this machine —
+pid 41234, running 87.4s in D:\projects\sample\.claude\worktrees\agent-example.
+1 run ahead of this one; waited 12.5s of at most 1800.0s (T-0428).
+```
+
+That is the queue and not a hang; it needs no intervention. **`Starting ANYWAY` is the line
+that matters to a review**: after half an hour a waiter gives up and runs beside the holder,
+so a report whose log carries it was not measured alone, and a failure in a file that branch
+does not touch is not evidence. Send it back to be re-run alone rather than reading it as a
+regression.
+
+Your own runs are in that queue with the workers', so a wave's testing and your verification
+serialise against each other. Whether that changes how you size a wave is your call — the
+cost is wall clock, and what it buys is that no result in the wave was manufactured by
+another run.
 
 ### 6. Cancellation
 If after refinement the task is not needed or the bug was not confirmed:
@@ -156,18 +233,96 @@ gitignored, and neither the board nor the tests read it), but it grows linearly 
 number of tasks and makes `git worktree list` unreadable exactly when you need it — when
 working out who is working where.
 
-Right after you merge a worker's branch and set the task to `done`, remove that worker's
-worktree — but only when BOTH conditions hold, not one of them:
-
-1. the branch is fully merged into `main`: it appears in `git branch --merged main`;
-2. the working directory is clean: `git -C <path> status --porcelain` prints nothing.
+**Stop the worktree's detached boards before you remove it.** A board started with
+`briefboard serve --detach` inside a worktree does not go down with that worktree, and it is
+right that it does not — detaching is what the mode is for, and the board is holding whatever
+agent sessions it started. Measured on 2026-08-25: seven such boards were still running more
+than a day after the cards that started them had merged and their worktrees had been deleted.
+They shut down cleanly once they were found, so nothing was lost; what it cost was an
+afternoon of finding them with `netstat`.
 
 ```bash
+briefboard status                       # in the worktree, BEFORE removing it
+briefboard stop --pid 12345             # each board it lists
+```
+
+**In a checkout of briefboard itself, spell these `node bin/briefboard-init.mjs status` and
+`node bin/briefboard-init.mjs stop --pid 12345`**, and the `--all-projects` pair below the
+same way. Exactly one of the two spellings works where you are standing: `package.json` maps
+the `briefboard` name to `bin/briefboard-init.mjs` and ships no `bin/briefboard.mjs`, so in a
+checkout the bare name does not resolve, while an installed project has the name and no
+`bin/` directory at all — `init` copies `server/`, `tools/`, `ui/` and `agents/`, and not
+that one. The short form is written for the installed reader and is **not** a mistake to
+correct (CONTRIBUTING.md, "What this checkout is not"); it cost four workers in this
+checkout a rediscovery each before it was written down here (T-0541).
+
+**And when somebody skips that step, this is how the board is found.** The registry a board
+files itself in is briefboard's own directory, not the worktree's, so it survives the removal
+and one command lists every board on the machine with the project each of them serves:
+
+```bash
+briefboard status --all-projects        # from anywhere; a removed project is marked
+briefboard stop --pid 12345 --all-projects
+```
+
+Run it when a wave of workers has finished, or whenever a machine feels busy. A board whose
+project is gone is named as such in the listing, together with the exact command that stops
+it. `stop` still refuses to guess: without `--all-projects` a pid belonging to another project
+is refused rather than acted on, and the refusal names the project and the command.
+
+Right after you merge a worker's branch and set the task to `done`, remove that worker's
+worktree — but only when ALL THREE conditions hold, not two of them:
+
+1. the branch is fully merged into `main`: it appears in `git branch --merged main`;
+2. the working directory is clean: `git -C <path> status --porcelain` prints nothing;
+3. nothing is working in it: the entry is not marked `locked` in `git worktree list`,
+   `node tools/task.mjs sessions` reports no `running` session for its task, and you have
+   dispatched no worker that could be inside it.
+
+```bash
+git worktree list                                    # is <dir> marked "locked"?
+node tools/task.mjs sessions                         # anything still "running"?
 git branch --merged main                             # is task/T-0007-slug there?
 git -C .claude/worktrees/<dir> status --porcelain    # empty?
 git worktree remove .claude/worktrees/<dir>
 git branch -d task/T-0007-slug
 ```
+
+**Conditions 1 and 2 do not imply condition 3**, which is why it is on the list and not in a
+sentence beside it. A worker dispatched a minute ago has a branch that still points at
+`main`, so it is trivially "fully merged", and has written nothing yet, so its directory is
+"clean": both pass while the worktree is in active use, and the emptier it is the more it
+looks like the stale ones. Measured on 2026-09-07, in a sweep run under this very section:
+28 stale worktrees removed and a 29th attempted — the live worktree of the worker then
+running T-0522, whose branch appeared in `git branch --merged main` and printed nothing for
+`status --porcelain`. Only the `locked` flag refused the removal.
+
+**Condition 3's three parts cover different worktrees, and no one of them covers all**, so
+it is worth being exact about what each is good for:
+
+- `locked` is a **backstop, not a test**. Whatever created the worktree sets it — not any
+  check of yours: a dispatched subagent's carries `locked claude agent … (pid N)`, which
+  `git worktree list --porcelain` prints in full, while one you made yourself with
+  `git worktree add` carries nothing at all. It refuses a removal you should not have
+  attempted. It never tells you that a removal is safe.
+- `node tools/task.mjs sessions` answers for the sessions the **board** started and for no
+  others — it reads `.briefboard/sessions/registry.json`. So it speaks for
+  `.briefboard/worktrees/T-NNNN` and is silent about `.claude/worktrees`: measured on
+  2026-09-07, two dispatched subagent workers were running in this repository at the time
+  and appeared nowhere in its output.
+- which workers you dispatched, no command answers. You dispatched them, so you are the one
+  who knows.
+
+The three conditions are **necessary**. What makes them sufficient is the moment you check
+them in: between the last check and `git worktree remove` you can dispatch a worker into a
+directory you have just called idle, and no better command closes that window — the
+ordering does. Sweep when you are dispatching nobody, and never in the middle of a wave.
+
+**That is a rule about timing, not a reason to keep them.** Once the wave is finished, a
+worktree whose task is `done`, whose branch is merged, that carries no lock and has no
+session running is exactly the case this section exists for: remove it, and remove the next
+one. The alternative is the 86 entries and 119 MB above, and a `git worktree list` you
+cannot read at the one moment you need to.
 
 If `remove` refuses because of uncommitted changes, find out what those changes are — do
 not force it. `--force` throws away the only copy of work the worker may not have
@@ -193,9 +348,10 @@ briefboard removes either kind of worktree automatically, and nothing should —
 that deletes working directories on its own will one day delete the one that mattered.
 The decision to delete is a human one.
 
-A one-off sweep of the worktrees already accumulated is your job as well, and it is done
-only when no worker is active: removing a directory a running worker is using breaks it
-mid-task.
+A one-off sweep of the worktrees already accumulated is your job as well, under the same
+three conditions and one entry at a time. Condition 3 is what makes a sweep safe, and the
+timing above is what makes condition 3 worth checking at all: a sweep run in the middle of
+a wave is checking a fact that stops being true while it works.
 
 ## Hard rules
 - You are the only one who sets the `open`, `ready`, `done`, `cancelled` statuses.
@@ -210,6 +366,7 @@ mid-task.
   in its own worktree (`.claude/worktrees/…`). When launching workers in parallel,
   make sure each one isolates itself.
 - Merging worker branches into main is done only by the orchestrator and only sequentially.
-- A worktree is removed only under both conditions from §7 (branch merged into `main` AND
-  a clean working directory); never with `--force`, never for an unmerged branch, and
-  never for a `locked` entry.
+- A worktree is removed only under all three conditions from §7 (branch merged into `main`,
+  a clean working directory, AND nothing working in it); never with `--force`, never for an
+  unmerged branch, and never for a `locked` entry. The first two are satisfied by a worker
+  that has not committed yet, which is why the third is on the list.

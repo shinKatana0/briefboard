@@ -290,6 +290,42 @@ describe('the review session runs only where there is something to review', () =
     assert.match((await readJson(res)).error, /T-0099 not found/, answerOf(res));
   });
 
+  // T-0323. /review's siblings /done and /remove-worktree have always named the
+  // class of a refusal; this endpoint sent `{error}` alone. It has exactly two
+  // classes and both are enumerated here rather than one being spot-checked —
+  // /start's table lives in tests/worker-session-api.test.js.
+  describe('every refusal names its class (T-0323)', () => {
+    const REFUSALS = [
+      { what: 'an id the board has never heard of', id: 'T-0099', status: 404, reason: 'no-task' },
+      { what: 'a task that is not in review', id: 'T-0013', status: 409, reason: 'bad-status' },
+    ];
+
+    for (const refusal of REFUSALS) {
+      it(`${refusal.what} is ${refusal.status} with reason ${refusal.reason}`, async () => {
+        const server = await startServer(makeRoot(), { BRIEFBOARD_ORCHESTRATOR_CMD: PRINT_CWD });
+
+        const res = await review(server, refusal.id);
+        const data = await readJson(res);
+
+        assert.strictEqual(res.status, refusal.status, answerOf(res));
+        assert.strictEqual(data.reason, refusal.reason, answerOf(res));
+        // Added beside the message, never instead of it: the two tests above
+        // read that message, and so does every client written before this field.
+        assert.ok(data.error, `${refusal.reason} must still say it in words`);
+      });
+    }
+
+    it('every reason it sends is a key of the exit table the CLI reads', () => {
+      const { BOARD_EXITS } = require('../server/boardstatus.js');
+      for (const refusal of REFUSALS) {
+        assert.ok(
+          Object.prototype.hasOwnProperty.call(BOARD_EXITS, refusal.reason),
+          `${refusal.reason} is not in BOARD_EXITS, so the CLI could not map it`
+        );
+      }
+    });
+  });
+
   it('an id that is not a task id is not routed at all', async () => {
     const server = await startServer(makeRoot(), { BRIEFBOARD_ORCHESTRATOR_CMD: PRINT_CWD });
     const res = await fetch(server.baseUrl + '/api/task/T-99/review', { method: 'POST' });

@@ -22,9 +22,10 @@ const { spawn } = require('node:child_process');
 const { fetch, waitForExit, stopProcess } = require('./helpers/bounded.js');
 // A failing assertion here says what the board answered — code and body (T-0134).
 const { readJson, answerOf } = require('./helpers/response.js');
-const { HOST, SERVER_PATH, freePort, occupyPort, waitForBanner } = require('./helpers/board.js');
+const { HOST, SERVER_PATH, freePort, occupyPort, waitForBanner, waitForOutput } = require('./helpers/board.js');
 const { AUTO_PORT_VALUE, DEFAULT_PORT, FALLBACK_ATTEMPTS } = require('../server/listen.js');
 const { tempDir } = require('./helpers/tmp.js');
+const { removeOrReport } = require('./helpers/rm.js');
 
 const cleanups = [];
 
@@ -35,7 +36,12 @@ afterEach(async () => {
 // A project root named `name`, so path.basename(PROJECT) is under test control.
 function makeProjectRoot(name) {
   const parent = tempDir('briefboard-startup-test-');
-  cleanups.push(async () => fs.rmSync(parent, { recursive: true, force: true }));
+  // Reporting rather than throwing, for a reason of this file's own on top of
+  // T-0450's: `cleanups` is one LIFO array of removals AND process stops, so a
+  // throw here abandons everything still in it — a spawned server left running
+  // and an occupied port left held for the rest of the file. tmp.js's `after()`
+  // removes this directory again on removeTree's budget, and that one throws.
+  cleanups.push(async () => removeOrReport(parent));
   const root = path.join(parent, name);
   fs.mkdirSync(path.join(root, 'doc', 'brief'), { recursive: true });
   fs.writeFileSync(path.join(root, 'doc', 'backlog.md'), '# Backlog\n');
@@ -65,8 +71,9 @@ function occupyOn(port) {
 // on start-up, which is the one thing it turns into an error.
 // The watchdog is off for the same reason startBoard() turns it off (T-0159):
 // it runs git against the project on its own, and a git process holds that
-// directory as its cwd — which on Windows is enough to make the rmSync above
-// fail with EPERM. The port and the banner are what this file is about.
+// directory as its cwd — which on Windows is enough to make the removal above
+// fail with EPERM (remeasured against a project root in T-0450). The port and
+// the banner are what this file is about.
 function spawnServer(root, env = {}) {
   const proc = spawn(process.execPath, [SERVER_PATH], {
     env: {
@@ -93,6 +100,9 @@ function spawnServer(root, env = {}) {
       return { code, stdout, stderr };
     },
     ready: (timeoutMs) => waitForBanner(proc, () => ({ stdout, stderr }), timeoutMs),
+    // ready() promises the port and nothing else about the banner (T-0352), so a
+    // test that reads any OTHER line waits for that line with this.
+    waitForStdout: (re, timeoutMs) => waitForOutput(() => ({ stdout, stderr }), re, timeoutMs),
   };
 }
 
@@ -189,7 +199,7 @@ describe('port selection', () => {
     assert.strictEqual(printed, requested);
     const board = await boardJson(printed);
     assert.deepStrictEqual(board.tasks, []);
-    assert.match(server.out().stdout, new RegExp(`bound: +${HOST}:${requested}`));
+    await server.waitForStdout(new RegExp(`bound: +${HOST}:${requested}`));
   });
 
   it('exits with an error when an explicitly requested port is taken, and binds nothing else', async () => {
@@ -238,7 +248,7 @@ describe('port selection', () => {
     const printed = await server.ready();
 
     assert.ok(!range.includes(printed), `the board must not sit in the human range: got ${printed}`);
-    assert.match(server.out().stdout, new RegExp(`bound: +${HOST}:${printed}`));
+    await server.waitForStdout(new RegExp(`bound: +${HOST}:${printed}`));
     const board = await boardJson(printed);
     assert.deepStrictEqual(board.tasks, [], 'and it is this board that answers there');
   });
@@ -254,7 +264,7 @@ describe('port selection', () => {
   it('holds localhost while it is up and leaves the port free when it exits', async () => {
     const root = makeProjectRoot('demo-project');
     const port = await freePort();
-    const server = spawnServer(root, { HOST: '0.0.0.0', PORT: String(port) });
+    const server = spawnServer(root, { AGENTBOARD_HOST: '0.0.0.0', PORT: String(port) });
     await server.ready();
 
     assert.strictEqual(
@@ -280,6 +290,11 @@ describe('port selection', () => {
     const server = spawnServer(root, { BRIEFBOARD_NAME: 'Payments API' });
     await server.ready();
 
-    assert.match(server.out().stdout, /project: +Payments API/);
+    // Waited for, not read. `project:` is the banner's SECOND line and this is
+    // the case that caught T-0352's change on the full suite: with ready() no
+    // longer waiting for a line four places further down, reading stdout here
+    // found only `briefboard: http://127.0.0.1:50818` and nothing else yet. It
+    // had been passing on that accident, exactly as the card describes.
+    await server.waitForStdout(/project: +Payments API/);
   });
 });

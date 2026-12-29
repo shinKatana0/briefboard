@@ -27,8 +27,10 @@ const {
   compileTokenPattern,
   parseTokensMode,
   extractTokens,
+  countTokens,
   summarizeSessions,
   spawnFailureHint,
+  LOG_TAIL_BYTES,
   MAX_FINISHED,
   MAX_HISTORY,
   REGISTRY_FILE,
@@ -85,6 +87,15 @@ function sessionsDir(project) {
 
 function readLog(logPath) {
   return fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8') : '';
+}
+
+// The logs in that directory, and only they. It is also where the session
+// registry lives, and since T-0411 a start writes its claim there BEFORE the log
+// stream is opened — so "one file in the directory" stopped meaning "the log is
+// there" and started meaning "the log is not there yet". This is the same filter
+// every other suite that looks into this directory already uses.
+function logFiles(dir) {
+  return fs.existsSync(dir) ? fs.readdirSync(dir).filter((name) => name.endsWith('.log')) : [];
 }
 
 // A value the session printed is ONE complete line of the log, never the whole
@@ -561,9 +572,12 @@ describe('startSession', () => {
     const runner = makeRunner({ command: nodeCmd('setInterval(function(){}, 1000)') });
     const first = await runner.startSession('T-0011');
     assert.strictEqual(first.started, true);
+    // `elsewhere: false`: the session in the way is this runner's own, which is
+    // what tells a caller its transition is not to be undone (T-0390).
     assert.deepStrictEqual(await runner.startSession('T-0011'), {
       started: false,
       reason: 'already-running',
+      elsewhere: false,
     });
     assert.strictEqual(runner.list().filter((s) => s.status === 'running').length, 1);
   });
@@ -617,8 +631,8 @@ describe('a failed spawn is reported, not thrown', () => {
     await runner.startSession('T-0011');
     const dir = sessionsDir(project);
     // The log stream is opened and flushed asynchronously, so wait for the file.
-    await waitFor(() => fs.readdirSync(dir).length === 1, SPAWN_WAIT_BUDGET_MS, 'the log file to appear');
-    const [file] = fs.readdirSync(dir);
+    await waitFor(() => logFiles(dir).length === 1, SPAWN_WAIT_BUDGET_MS, 'the log file to appear');
+    const [file] = logFiles(dir);
     await waitFor(
       () => /failed to start session/.test(readLog(path.join(dir, file))),
       SPAWN_WAIT_BUDGET_MS,
@@ -660,8 +674,8 @@ describe('a failed spawn is reported, not thrown', () => {
       assert.match(runner.logged.error.join('\n'), /cmd \/c/);
 
       const dir = sessionsDir(project);
-      await waitFor(() => fs.readdirSync(dir).length === 1, SPAWN_WAIT_BUDGET_MS, 'the log file to appear');
-      const [file] = fs.readdirSync(dir);
+      await waitFor(() => logFiles(dir).length === 1, SPAWN_WAIT_BUDGET_MS, 'the log file to appear');
+      const [file] = logFiles(dir);
       await waitFor(
         () => /cmd \/c/.test(readLog(path.join(dir, file))),
         SPAWN_WAIT_BUDGET_MS,
@@ -691,8 +705,8 @@ describe('a failed spawn is reported, not thrown', () => {
       assert.doesNotMatch(runner.logged.error.join('\n'), /cmd \/c/);
 
       const dir = sessionsDir(project);
-      await waitFor(() => fs.readdirSync(dir).length === 1, SPAWN_WAIT_BUDGET_MS, 'the log file to appear');
-      const [file] = fs.readdirSync(dir);
+      await waitFor(() => logFiles(dir).length === 1, SPAWN_WAIT_BUDGET_MS, 'the log file to appear');
+      const [file] = logFiles(dir);
       await waitFor(
         () => /failed to start session/.test(readLog(path.join(dir, file))),
         SPAWN_WAIT_BUDGET_MS,
@@ -1285,7 +1299,14 @@ describe('one session per task, across board processes', () => {
     const runner = makeRunner({ project, command: nodeCmd("console.log('x')") });
 
     const result = await runner.startSession('T-0011');
-    assert.deepStrictEqual(result, { started: false, reason: 'already-running' });
+    // The same reason as a refusal by one of our own, and `elsewhere` is the
+    // whole of the difference: a caller that wrote a status and a rework round
+    // before dispatching undoes them on this and keeps them on the other (T-0390).
+    assert.deepStrictEqual(result, {
+      started: false,
+      reason: 'already-running',
+      elsewhere: true,
+    });
     // Nothing was spawned, and nothing was written on the other board's behalf.
     assert.deepStrictEqual(
       fs.readdirSync(sessionsDir(project)).filter((n) => n.endsWith('.log')),
@@ -1546,6 +1567,38 @@ function backlogFile(project) {
   return path.join(project, 'doc', 'backlog.md');
 }
 
+// A session that runs until the test lets it go: it announces itself with a
+// file, then blocks. Those two moments are what make "while the session was
+// still live" a fact in the concurrent-write test below rather than a hope about
+// scheduling.
+const HANDSHAKE = nodeCmd(
+  "const fs=require('fs');const w=new Int32Array(new SharedArrayBuffer(4));" +
+    "fs.writeFileSync('started','1');const t=Date.now();" +
+    "while(!fs.existsSync('go')&&Date.now()-t<20000){Atomics.wait(w,0,0,25);}" +
+    "console.log('idle');"
+);
+
+// The project's own CLI, in its own process, against the same backlog file —
+// what an orchestrator actually runs, not a stand-in for it. AGENTBOARD_ROOT is
+// how a caller outside the project points it at one (WORKER.md step 1), and
+// helpers/env.js has already cleared that variable, so this is the only value it
+// can have here.
+function runCli(project, args) {
+  return new Promise((resolve) => {
+    const child = spawn(
+      process.execPath,
+      [path.join(__dirname, '..', 'tools', 'task.mjs'), ...args],
+      { cwd: path.join(__dirname, '..'), env: { ...process.env, AGENTBOARD_ROOT: project } }
+    );
+    let out = '';
+    child.stdout.on('data', (b) => (out += b));
+    child.stderr.on('data', (b) => (out += b));
+    child.once('close', (code) => resolve({ code, out }));
+  });
+}
+
+const REPORT = '### Worker report';
+
 function writeBacklog(project, { status = 'open', briefs = '', description = '' } = {}) {
   const file = backlogFile(project);
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1696,6 +1749,134 @@ describe('a session that changed nothing says so in its log', () => {
     writeBacklog(other);
     const otherRunner = makeRunner({ project: other, command: nodeCmd("console.log('idle')") });
     assert.doesNotMatch(await runToCompletion(otherRunner, 'T-0099'), /\[briefboard\] this session/);
+  });
+
+  // ---------- what a session writes, and what somebody else does (T-0394) ----------
+
+  it('a worker that wrote its report and died before the status is NOT empty', async () => {
+    const project = makeProject();
+    writeBacklog(project, { status: 'in_progress', description: 'Do it.' });
+    const runner = makeRunner({
+      project,
+      workerCommand: backlogEdit(
+        "fs.readFileSync(f,'utf8') + '\\n### Worker report\\nBranch: task/T-0011-x\\n'"
+      ),
+    });
+
+    // T-0118's ending: the branch is committed, the report is on the card, the
+    // status was never written. Before this card that run was stamped with the
+    // hint — a wrong diagnosis as the last word of the log.
+    const log = await runToCompletion(runner, TASK, { kind: 'worker' });
+    assert.doesNotMatch(log, HINT_RE);
+    assert.match(fs.readFileSync(backlogFile(project), 'utf8'), /status: in_progress/);
+  });
+
+  it('a second round appended to the one report section is NOT empty either', async () => {
+    const project = makeProject();
+    writeBacklog(project, {
+      status: 'in_progress',
+      description: `${REPORT}\nBranch: task/T-0011-x\nWhat: the first round.`,
+    });
+    const runner = makeRunner({
+      project,
+      workerCommand: backlogEdit("fs.readFileSync(f,'utf8') + 'What: the rework.\\n'"),
+    });
+
+    const log = await runToCompletion(runner, TASK, { kind: 'worker' });
+    assert.doesNotMatch(log, HINT_RE);
+
+    // This is what the choice of a hash over presence or a count is for. The
+    // report is the one compared section a rework APPENDS TO instead of opening
+    // again, so both of the cheaper answers are unchanged across a run that
+    // wrote a whole second round — asserted here so a later simplification to
+    // either of them fails this test instead of passing it.
+    const after = fs.readFileSync(backlogFile(project), 'utf8');
+    assert.strictEqual(after.split('\n').filter((l) => l.trim() === REPORT).length, 1);
+  });
+
+  it('a card that already carries a report is still empty when the session adds nothing', async () => {
+    const project = makeProject();
+    writeBacklog(project, {
+      status: 'in_progress',
+      description: `${REPORT}\nBranch: task/T-0011-x\nWhat: an earlier round.`,
+    });
+    const runner = makeRunner({ project, workerCommand: nodeCmd("console.log('idle')") });
+
+    // The other side of the test above: presence alone would excuse this run,
+    // and this run did nothing.
+    assert.match(await runToCompletion(runner, TASK, { kind: 'worker' }), HINT_RE);
+  });
+
+  it('a report AND a status is unchanged: still not empty', async () => {
+    const project = makeProject();
+    writeBacklog(project, { status: 'in_progress', description: 'Do it.' });
+    const runner = makeRunner({
+      project,
+      workerCommand: backlogEdit(
+        "fs.readFileSync(f,'utf8').replace('status: in_progress','status: review')" +
+          " + '\\n### Worker report\\nBranch: task/T-0011-x\\n'"
+      ),
+    });
+
+    assert.doesNotMatch(await runToCompletion(runner, TASK, { kind: 'worker' }), HINT_RE);
+  });
+
+  it('another writer touching the card while the session runs does not excuse it', async () => {
+    const project = makeProject();
+    writeBacklog(project, { status: 'in_progress', description: 'Do it.' });
+    const runner = makeRunner({ project, workerCommand: HANDSHAKE });
+
+    const started = await runner.startSession(TASK, { kind: 'worker' });
+    assert.strictEqual(started.started, true);
+    await waitFor(
+      () => fs.existsSync(path.join(project, 'started')),
+      SPAWN_WAIT_BUDGET_MS,
+      'the session to reach the handshake'
+    );
+
+    // A real second process, the real CLI, the real lock — while the session is
+    // provably still running. It changes the priority and writes a
+    // "### Priority changes" line into the very description the session's report
+    // would have gone into.
+    const cli = await runCli(project, ['priority', TASK, 'Blocker']);
+    assert.strictEqual(cli.code, 0, cli.out);
+    const touched = fs.readFileSync(backlogFile(project), 'utf8');
+    assert.match(touched, /### Priority changes/);
+    assert.match(touched, /Blocker/);
+    assert.strictEqual(runner.get(TASK).status, 'running');
+
+    fs.writeFileSync(path.join(project, 'go'), '1');
+    await waitFor(
+      () => runner.get(TASK).status === 'exited',
+      SPAWN_WAIT_BUDGET_MS,
+      `${TASK} to exit`
+    );
+    await runner.shutdown();
+
+    // The session wrote nothing, so the log says so. Comparing the description
+    // as a whole — the obvious way to notice a report — would have handed this
+    // run somebody else's work and called it finished.
+    assert.match(readLog(started.logPath), HINT_RE);
+  });
+
+  it('the hint states the exit code and ranks no cause it cannot measure', async () => {
+    const project = makeProject();
+    writeBacklog(project);
+    const runner = makeRunner({
+      project,
+      command: nodeCmd("console.error('gave up'); process.exit(3)"),
+    });
+
+    const log = await runToCompletion(runner, TASK);
+    assert.match(log, /exited with code 3/);
+    assert.match(log, /### Worker report/);
+    // The words this card exists to remove: a cause presented as the likely one
+    // when nothing here measures which cause is likely. It was wrong in the run
+    // that prompted the change, and it was the last line of that log.
+    assert.doesNotMatch(log, /usual cause/);
+    assert.doesNotMatch(log, /\busually\b/);
+    // Still names them, though — a hint that says nothing is worth nothing.
+    assert.match(log, /permission/);
   });
 });
 
@@ -1899,6 +2080,129 @@ describe('the user declares whether the number in the log is a sum or a total (T
   });
 });
 
+// T-0361. The count used to run over the last 200 KB of a log — the read the
+// BOARD uses to SHOW a log, where the cap is what it costs to ship one into a
+// browser. In `sum` mode that silently dropped every match before the cut:
+// measured on the card, a 317 200-byte log holding 4 000 tokens by construction
+// reported 2 590, and 2 590 looks exactly like a right number.
+describe('the token count reads the whole log, or says it could not (T-0361)', () => {
+  const OBVIOUS = '"output_tokens":\\s*(\\d+)';
+  const re = () => compileTokenPattern(OBVIOUS);
+
+  // A log built to a total nothing here computes: `blocks` usage blocks of ten
+  // tokens each is 10 * blocks, by construction. `pad` is what makes the file
+  // long enough for the question to arise at all — the padding carries no
+  // number, so it cannot move the total.
+  function builtLog(blocks, pad) {
+    const dir = tempDir('briefboard-tokens-');
+    const file = path.join(dir, 'session.log');
+    let text = '';
+    for (let i = 0; i < blocks; i++) {
+      text += `{"type":"assistant","pad":"${'x'.repeat(pad)}","usage":{"output_tokens": 10}}\n`;
+    }
+    fs.writeFileSync(file, text);
+    return { file, total: blocks * 10 };
+  }
+
+  it('a log past the tail reports the tokens it holds, not the ones after the cut', () => {
+    const { file, total } = builtLog(400, 730);
+    assert.strictEqual(total, 4000);
+    // Without this the rest proves nothing: a fixture inside the tail is counted
+    // correctly by the code this card is about.
+    assert.ok(
+      fs.statSync(file).size > LOG_TAIL_BYTES,
+      `the fixture is ${fs.statSync(file).size} bytes and has to be past ${LOG_TAIL_BYTES}`
+    );
+
+    const whole = countTokens(file, re(), 'sum');
+    assert.strictEqual(whole.tokens, total, JSON.stringify(whole));
+    assert.strictEqual(whole.partial, false);
+
+    // The same file through the read this replaced. It is short, which is the
+    // defect, and the assertion above is only worth something because it is.
+    const tail = countTokens(file, re(), 'sum', { maxBytes: LOG_TAIL_BYTES });
+    assert.ok(tail.tokens < total, `the tail read must fall short of ${total}, it gave ${tail.tokens}`);
+  });
+
+  it('and a count that could not reach the start of the log says so', () => {
+    const { file } = builtLog(400, 730);
+    assert.strictEqual(countTokens(file, re(), 'sum', { maxBytes: LOG_TAIL_BYTES }).partial, true);
+    assert.strictEqual(countTokens(file, re(), 'sum').partial, false, 'a log read whole is not partial');
+  });
+
+  it('in last mode finds the number even when nothing matches near the end', () => {
+    const dir = tempDir('briefboard-tokens-last-');
+    const file = path.join(dir, 'session.log');
+    // The total first, then a quarter of a megabyte of output after it — an
+    // agent that reports and then dumps. The tail read answered null here.
+    fs.writeFileSync(file, `{"usage":{"output_tokens": 4242}}\n${'nothing to match here\n'.repeat(12000)}`);
+    assert.ok(fs.statSync(file).size > LOG_TAIL_BYTES);
+    assert.strictEqual(countTokens(file, re(), 'last').tokens, 4242);
+    assert.strictEqual(countTokens(file, re(), 'last', { maxBytes: LOG_TAIL_BYTES }).tokens, null);
+  });
+
+  // The mistake a chunked read makes: a match that straddles the boundary
+  // between two chunks, counted twice or not at all. Every boundary in the file
+  // is tried by moving the chunk size, so no single lucky alignment can pass for
+  // the answer.
+  it('gives the same total wherever the chunk boundaries fall', () => {
+    const { file, total } = builtLog(120, 20);
+    for (let chunk = 40; chunk <= 120; chunk++) {
+      const counted = countTokens(file, re(), 'sum', { chunkBytes: chunk });
+      assert.strictEqual(counted.tokens, total, `a ${chunk}-byte chunk gave ${counted.tokens}`);
+    }
+  });
+
+  // A chunk boundary can fall INSIDE a UTF-8 sequence, and the expression is the
+  // user's — it may well be written in their language. So the multi-byte
+  // characters are put where they can do damage: inside the match itself, where
+  // half a sequence read as text turns the match into something else and the
+  // number is lost. Nothing in the padding would prove this.
+  it('and is not thrown by a multi-byte character split across two chunks', () => {
+    const dir = tempDir('briefboard-tokens-utf8-');
+    const file = path.join(dir, 'session.log');
+    let text = '';
+    for (let i = 0; i < 100; i++) text += `выполнено, использовано токенов: 3\n`;
+    fs.writeFileSync(file, text);
+    const cyrillic = () => compileTokenPattern('использовано токенов: (\\d+)');
+    for (let chunk = 32; chunk <= 96; chunk++) {
+      const counted = countTokens(file, cyrillic(), 'sum', { chunkBytes: chunk });
+      assert.strictEqual(counted.tokens, 300, `a ${chunk}-byte chunk gave ${counted.tokens}`);
+    }
+  });
+
+  it('a log that is not there is not a count of zero', () => {
+    const missing = path.join(tempDir('briefboard-tokens-gone-'), 'never-written.log');
+    const counted = countTokens(missing, re(), 'sum');
+    assert.strictEqual(counted.ok, false);
+    assert.strictEqual(counted.code, 'ENOENT');
+  });
+
+  it('one run counted short makes the task’s whole total a lower bound', () => {
+    const at = (n) => `2026-01-0${n}T00:00:00.000Z`;
+    const short = summarizeSessions('T-0011', [
+      { id: 'T-0011', kind: 'worker', startedAt: at(1), endedAt: at(2), status: 'exited', exitCode: 0, tokens: 100 },
+      {
+        id: 'T-0011',
+        kind: 'worker',
+        startedAt: at(2),
+        endedAt: at(3),
+        status: 'exited',
+        exitCode: 0,
+        tokens: 50,
+        tokensPartial: true,
+      },
+    ]);
+    assert.strictEqual(short.tokens, 150, 'the number it has is still the number it has');
+    assert.strictEqual(short.tokensPartial, true, 'an exact number plus a short one is a short one');
+
+    const whole = summarizeSessions('T-0011', [
+      { id: 'T-0011', kind: 'worker', startedAt: at(1), endedAt: at(2), status: 'exited', exitCode: 0, tokens: 100 },
+    ]);
+    assert.strictEqual(whole.tokensPartial, false, 'a task read whole makes no such claim');
+  });
+});
+
 describe('the runner sums every session a task had', () => {
   it('keeps both runs of a task, where the record map keeps only the last', async () => {
     const project = makeProject();
@@ -1962,6 +2266,31 @@ describe('the runner sums every session a task had', () => {
     await runToCompletion(runner, 'T-0011');
     await waitFor(() => runner.costs()['T-0011'].tokens !== null, SPAWN_WAIT_BUDGET_MS, 'the tokens to be read');
     assert.strictEqual(runner.costs()['T-0011'].tokens, 36);
+  });
+
+  // The same defect through the whole chain rather than in the reader alone
+  // (T-0361): a real session, a real log past the tail, and the number the card
+  // would show. 4 000 lines of ~80 bytes carrying ten tokens each is 40 000 by
+  // construction — the session is what counts them, nothing here does.
+  it('counts a session whose log is past the tail, all of it', async () => {
+    const project = makeProject();
+    const runner = makeRunner({
+      project,
+      command: nodeCmd(
+        "for (let i = 0; i < 4000; i++) console.log('pad ' + 'x'.repeat(58) + ' usage: out=10');"
+      ),
+      tokensPattern: 'out=(\\d+)',
+    });
+    await runToCompletion(runner, 'T-0011');
+    await waitFor(() => runner.costs()['T-0011'].tokens !== null, SPAWN_WAIT_BUDGET_MS, 'the tokens to be read');
+
+    // The premise of the test, read off the log the session actually wrote.
+    const log = runner.readLogTail('T-0011');
+    assert.ok(log.totalBytes > LOG_TAIL_BYTES, `the session wrote ${log.totalBytes} bytes`);
+
+    const cost = runner.costs()['T-0011'];
+    assert.strictEqual(cost.tokens, 40000, 'every match in the log, not the ones after the cut');
+    assert.strictEqual(cost.tokensPartial, false, 'and it was read whole, so it claims nothing else');
   });
 
   it('counts nothing, and says why, when the declared mode is unknown', async () => {

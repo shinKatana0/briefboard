@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
+Assign implementation and review to different agents in the same project. Follow each attempt, see which decisions need your input and check the branch before you merge. [Try six workflows](doc/guide/workflows.en.md).
+
+### Added
+
+- Discover Codex CLI, Claude Code and Kimi CLI with `npx briefboard agents`. Save worker and reviewer roles explicitly, then load them with `npx briefboard serve --agents`. Existing custom command templates remain available through plain `serve`.
+- Inspect accepted work against individual criteria, record human decisions and collect requests in Attention. Optional model-assisted assessment requires a configured endpoint and human review.
+- Inspect disk pressure, configure folder inventories and preview Storage settings. Managed disposable briefing output requires explicit configuration.
+- Enroll local projects in Insights, preview structured history, inspect separate attempts and download redacted JSON or CSV. Optional local Codex hooks require review and trust. A declared provider or model does not verify actual usage or cost.
+- Start a detached board and locate or stop it with the package CLI. Read the [first workflow](doc/guide/start.en.md) and [operating guide](doc/guide/guide.en.md) before enabling agent dispatch.
+
+### Upgrading an existing project
+
+Finish active sessions and stop the board. Back up the project and its installation manifest. Preview `npx briefboard@0.8.0 update` before `npx briefboard@0.8.0 update --apply`. Review local changes and any files the installer retained. Keep task history, logs and role settings private. Collection and new agent presets require separate opt-in.
+
 ## [0.7.1] - 2026-08-24
 
 **Nothing a user installs is different.** The published package carries no tests
@@ -892,6 +908,7 @@ First public slice.
   `HOST` / `AGENTBOARD_HOST`.
 - Zero runtime dependencies; requires Node.js >= 21.
 
+[0.8.0]: https://github.com/shinKatana0/briefboard/releases/tag/v0.8.0
 [Unreleased]: https://keepachangelog.com/en/1.1.0/
 [0.2.0]: https://github.com/shinKatana0/briefboard/releases/tag/v0.2.0
 [0.1.2]: https://github.com/shinKatana0/briefboard/releases/tag/v0.1.2

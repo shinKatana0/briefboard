@@ -2,20 +2,31 @@
 
 ## Supported versions
 
-The project is pre-1.0. Only the latest released version (currently the `0.1.x`
-line) receives security fixes.
+Only the latest published version receives security fixes. Check the
+[npm package](https://www.npmjs.com/package/briefboard) and follow the
+[upgrade instructions](doc/guide/start.en.md) for each installed project.
 
-| Version | Supported |
-| ------- | --------- |
-| 0.1.x   | Yes       |
-| < 0.1.0 | No        |
+## Local data and agents
+
+Keep `.briefboard/` out of Git. Review task files, session logs and exports
+before sharing them. Logs can contain code or other sensitive material.
+[Insights](doc/guide/insights.en.md) is optional. Its redacted downloads still
+describe activity patterns. Protect them as you would other project reports.
+
+Only enable agent commands for repositories you trust. Check the command path,
+working directory and permissions before dispatch. An agent may send project
+data to a remote service. Review optional Codex hooks separately and remove
+those entries before removing the executable they reference.
 
 ## Network model
 
 By default the server binds to `127.0.0.1` (loopback) and is reachable only from
-the local machine. A public bind is **opt-in** via the `HOST` / `AGENTBOARD_HOST`
-environment variables; when a non-loopback host is used the server prints a
-warning, because the board can read the backlog and also write to it (create a
+the local machine. A public bind is **opt-in** via the `AGENTBOARD_HOST`
+environment variable — a bare `HOST` is ignored, because shells such as tcsh and
+csh set that name by themselves and so do CI images, and a variable nobody set
+for briefboard must not be able to move the board off loopback (the board says
+so at start-up when it finds one). When a non-loopback host is used the server
+prints a warning, because the board can read the backlog and also write to it (create a
 task, cancel it, move it to open) without any authentication. Only
 expose it on a trusted network, and prefer a reverse proxy with authentication if
 you must reach it remotely.

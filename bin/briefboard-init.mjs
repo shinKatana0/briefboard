@@ -2,25 +2,44 @@
 'use strict';
 
 /**
- * briefboard-init.mjs - the `briefboard` CLI: `init`, `update` and `serve`.
+ * briefboard-init.mjs - the `briefboard` CLI: `init`, `update`, `serve`,
+ * `status` and `stop`.
  *
  * init   copies the board's runtime files (server/, tools/, ui/, agents/,
  *        AGENTS.md, CLAUDE.md) into the current project and scaffolds
  *        doc/backlog.md + doc/brief/. Existing files are never overwritten.
  * update brings an already installed project up to the package's version.
- * serve  starts the board for the current directory.
+ * serve  starts the board for the current directory - or for AGENTBOARD_ROOT,
+ *        when that is set, which is how --detach hands the project to the child
+ *        it leaves running after this terminal is gone (T-0378).
+ * status which boards are running for this directory, or - with
+ *        --all-projects - every board on this machine, whichever project it
+ *        serves, including one whose project has been removed (T-0326, T-0375).
+ * stop   asks one of them to stop, through the endpoint the board's own exit
+ *        button uses. It never kills anything (T-0326), and it acts outside this
+ *        directory's boards only when --all-projects says so (T-0375).
  */
 
 import fs from 'node:fs';
 import path from 'node:path';
+import http from 'node:http';
 import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 
-const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const SELF = fileURLToPath(import.meta.url);
+const PKG_ROOT = path.resolve(path.dirname(SELF), '..');
 const CWD = process.cwd();
+
+// One sanitiser for text that comes out of a file and reaches a terminal, from
+// the module that reads the files this CLI prints text out of (server/trace.js,
+// T-0436). Required AT THE CALL, the way boardStatusModule() and traceModule()
+// below are: `--version` and `update` are not board commands, and this entry
+// point loads no server module until a command needs one.
+const termSafe = (value) => require(path.join(PKG_ROOT, 'server', 'trace.js')).termSafe(value);
 
 // Top-level entries copied from the package into the target project. The copy is
 // per FILE, not per entry: a project of its own that already has a `tools/` or an
@@ -219,8 +238,12 @@ function packageFiles() {
   return out;
 }
 
-function manifestPath() {
-  return path.join(CWD, ...MANIFEST_REL.split('/'));
+// `root` is the project, which is the current directory for every command that
+// acts on "here" — and is not, for the one that can be pointed elsewhere: `serve`
+// takes AGENTBOARD_ROOT (see serveProject), and a detached board runs from
+// outside the project entirely (T-0378).
+function manifestPath(root = CWD) {
+  return path.join(root, ...MANIFEST_REL.split('/'));
 }
 
 /**
@@ -229,8 +252,8 @@ function manifestPath() {
  * or because it is there and unreadable. Both used to come back as a bare null,
  * which made a damaged manifest look exactly like a pre-0.2.0 install (T-0158).
  */
-function readManifest() {
-  const file = manifestPath();
+function readManifest(root = CWD) {
+  const file = manifestPath(root);
   if (!fs.existsSync(file)) return { manifest: null, problem: null };
   let parsed;
   try {
@@ -250,7 +273,11 @@ function readManifest() {
 // and the two are fixed by different things.
 function reportManifestProblem(problem) {
   if (!problem) return;
-  console.warn(`WARNING: ${MANIFEST_REL} ${problem}`);
+  // The problem may quote the file: a JSON.parse message carries the input it
+  // choked on, so `{\u001b[2K` comes back inside it verbatim (measured, node
+  // v24.18.0). That is manifest bytes on their way to a terminal, and it needs
+  // no `version` field to get there.
+  console.warn(`WARNING: ${MANIFEST_REL} ${termSafe(problem)}`);
   console.warn(`  The file is there, so this is not an install predating ${MANIFEST_SINCE}: the record exists`);
   console.warn('  and cannot be read, so nothing about this project\'s copy can be vouched for: every file');
   console.warn('  is held back as unknown provenance and "briefboard update --apply" replaces none of');
@@ -510,7 +537,9 @@ function init() {
   const theirs = (rel) => foreign.includes(rel);
   console.log('');
   console.log('Done. Next steps:');
-  console.log('  briefboard serve              # start the board at http://localhost:4571');
+  console.log('  npx briefboard serve          # run without a global install, then open the printed URL');
+  console.log('  npx briefboard agents         # check optional coding tools without starting them');
+  console.log('  briefboard serve              # alternative with the CLI installed on PATH');
   if (!theirs(SERVER_REL)) console.log('  node server/server.js         # the same board, started directly');
   if (!theirs(TASK_CLI)) {
     console.log('  node tools/task.mjs add --type feature --priority Major --title "..."');
@@ -672,7 +701,7 @@ function update({ apply, force }) {
   const version = packageVersion();
 
   console.log(`briefboard update - project ${CWD}`);
-  console.log(`package ${version}, this project's copy ${manifest ? manifest.version : 'unknown'}`);
+  console.log(`package ${version}, this project's copy ${manifest ? termSafe(manifest.version) : 'unknown'}`);
   reportManifestProblem(problem);
   if (preManifest) {
     console.log(`no ${MANIFEST_REL}: this project was installed by a briefboard before ${MANIFEST_SINCE},`);
@@ -809,7 +838,7 @@ function printVersion() {
     console.log('run "briefboard update" to compare this project\'s copy with the package');
     return;
   }
-  console.log(`this project's copy: ${manifest.version}`);
+  console.log(`this project's copy: ${termSafe(manifest.version)}`);
   if (manifest.version !== version) {
     console.log('versions differ - run "briefboard update" to see what would change');
   }
@@ -820,8 +849,18 @@ function printVersion() {
 function parseServeArgs(args) {
   const { parsePort } = require(path.join(PKG_ROOT, 'server', 'listen.js'));
   let port;
+  let detach = false;
+  let agents = false;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    if (arg === '--agents') {
+      agents = true;
+      continue;
+    }
+    if (arg === '--detach') {
+      detach = true;
+      continue;
+    }
     const inline = arg.startsWith('--port=') ? arg.slice('--port='.length) : null;
     if (arg !== '--port' && inline === null) throw new Error(`unknown option for serve: ${arg}`);
     const value = inline === null ? args[++i] : inline;
@@ -832,13 +871,35 @@ function parseServeArgs(args) {
     parsePort(value);
     port = value.trim();
   }
-  return { port };
+  return { port, detach, agents };
 }
 
-function serve({ port }) {
-  const local = path.join(CWD, ...SERVER_REL.split('/'));
+/**
+ * The project this `serve` is for: AGENTBOARD_ROOT when it is set, the current
+ * directory otherwise (T-0378).
+ *
+ * It used to be the current directory and nothing else — serve() ASSIGNED
+ * AGENTBOARD_ROOT from its own cwd on the way in, so a value already there was
+ * overwritten. That made the project something the process infers from where it
+ * stands, and `serve --detach` cannot afford that: its child must not stand in
+ * the project at all, because a live process pins its working directory and the
+ * project then cannot be removed while the board runs.
+ *
+ * So the project becomes an input. AGENTBOARD_ROOT rather than a flag of our
+ * own, because it is already the variable that means this everywhere else —
+ * server/server.js resolves PROJECT from it, and so do tools/task.mjs and the
+ * sessions the board starts. Nothing is silent about it: the line serve() prints
+ * first names the project it resolved.
+ */
+function serveProject() {
+  const configured = (process.env.AGENTBOARD_ROOT || '').trim();
+  return configured ? path.resolve(configured) : CWD;
+}
+
+function serve({ port, project = serveProject() }) {
+  const local = path.join(project, ...SERVER_REL.split('/'));
   const packaged = path.join(PKG_ROOT, ...SERVER_REL.split('/'));
-  const { manifest, problem } = readManifest();
+  const { manifest, problem } = readManifest(project);
   const present = fs.existsSync(local);
   const own = present ? ownFile(SERVER_REL, manifest) : null;
   // `existsSync` used to be the whole test, and since `init` copies per file that
@@ -850,7 +911,7 @@ function serve({ port }) {
   // along, and breaking a working board to punish a missing file is the worse trade.
   const declined = present && !own && manifest !== null;
   const serverPath = present && !declined ? local : packaged;
-  console.log(`briefboard serve - project ${CWD}`);
+  console.log(`briefboard serve - project ${project}`);
   console.log(`server: ${serverPath} (${serverPath === local ? "this project's copy" : 'installed package'})`);
   if (declined) {
     console.log(`${SERVER_REL} in this project is not briefboard's - ${MANIFEST_REL} does not list it,`);
@@ -872,7 +933,9 @@ function serve({ port }) {
       console.log(`version: package ${version}, this copy ${projectVersion ?? 'unknown'} - run "briefboard update" to update it`);
     }
   }
-  process.env.AGENTBOARD_ROOT = CWD;
+  // Written back so the server reads the project this command RESOLVED, whether it
+  // came in through the variable or from the current directory.
+  process.env.AGENTBOARD_ROOT = project;
   // An explicit --port is passed on as an explicit PORT, which the server
   // refuses to substitute if it is taken (server/listen.js).
   if (port !== undefined) process.env.PORT = port;
@@ -882,15 +945,507 @@ function serve({ port }) {
   require(serverPath);
 }
 
+// ---------- status, stop, serve --detach (T-0326) ----------
+//
+// All three are CLIENTS of things that already exist. `status` renders
+// server/boardstatus.js's report, the same one `node tools/task.mjs board`
+// prints. `stop` posts to POST /api/shutdown, which has been the board's own exit
+// button since T-0082 and is loopback-only there. Neither of them kills a
+// process, and that is a decision rather than an omission: measured on Windows 11,
+// a board killed with `taskkill /f` left its session's launcher dead and the
+// WORKER alive, still appending five seconds later (server/sessions.js). A stop
+// that reported success while orphaning an agent would be worse than having no
+// detach mode at all, so a board that does not answer is refused, not escalated.
+
+const boardStatusModule = () => require(path.join(PKG_ROOT, 'server', 'boardstatus.js'));
+const traceModule = () => require(path.join(PKG_ROOT, 'server', 'trace.js'));
+
+/**
+ * Where a detached board's own output goes - it has no terminal to write to, and
+ * discarding it would leave "the board never answered" with no way to find out
+ * why.
+ *
+ * OUTSIDE THE PROJECT since T-0378, in briefboard's own directory beside the
+ * registry (server/trace.js, honouring BRIEFBOARD_HOME). It used to be
+ * `<project>/.briefboard/boards/serve.log`, and the child inherits that fd as its
+ * stdout and stderr for as long as it runs.
+ *
+ * What that open handle costs was MEASURED rather than assumed, and the answer
+ * is not the one the card expected (Windows 11, node v24.18.0, 2026-08-26): with
+ * the log back inside the project and the cwd already moved, `rm -rf <project>`
+ * on a running board SUCCEEDED. libuv opens with share-delete, so the file goes
+ * to pending-delete and takes its name with it — the same thing tests/helpers/rm.js
+ * measured about a session's log. The working directory is what pins a project,
+ * and moving it (serveDetached below) is what makes the removal whole.
+ *
+ * The log moved anyway, for reasons that stand on their own: what a command
+ * prints has to be somewhere a reader can still look after the project is gone,
+ * briefboard's runtime state about a MACHINE belongs where the registry already
+ * went (T-0375), and a board writing into a directory it may be asked to remove
+ * is how the next platform gets to make this decision for us.
+ *
+ * ONE FILE PER LAUNCH, which the old name could not be. Appending every launch of
+ * one project to one file was defensible while the file was inside that project;
+ * a machine-wide directory would have made it one file for every board on the
+ * machine, so two boards' output would interleave and neither could be read. The
+ * wrinkle the old comment names is real - the fd is opened BEFORE the child
+ * exists, so its pid cannot be in the name - and the answer is the launching
+ * CLI's own pid plus the second it started in: unique among live processes,
+ * therefore unique among the launches that can overlap. `wx` is what makes that
+ * an assertion rather than an assumption: an exclusive create that succeeds is
+ * proof no other launch owns this file, and the counter below settles the rest.
+ */
+const DETACH_LOG_ATTEMPTS = 100;
+
+function detachLogPath(dir, attempt, now = new Date()) {
+  const stamp = now.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, '');
+  const suffix = attempt === 0 ? '' : `-${attempt}`;
+  return path.join(dir, `serve-${stamp}-${process.pid}${suffix}.log`);
+}
+
+// The log and the fd the child will write through. Never an existing file: the
+// caller prints this path and then hands the descriptor to a process that keeps
+// it open for days.
+function openDetachLog(dir) {
+  fs.mkdirSync(dir, { recursive: true });
+  const now = new Date();
+  for (let attempt = 0; attempt < DETACH_LOG_ATTEMPTS; attempt++) {
+    const file = detachLogPath(dir, attempt, now);
+    try {
+      return { file, fd: fs.openSync(file, 'wx') };
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    }
+  }
+  throw new Error(`could not open a log for this board in ${dir}: ${DETACH_LOG_ATTEMPTS} names were taken`);
+}
+
+// How long a board is given to answer on its port, and how long the CLI waits for
+// an answer from one. Not chosen: it is what starting a node process and having
+// it listen was measured to cost on this machine. Over 1308 boards under four
+// concurrent test suites (2026-08-17) the start-up banner took p50 10.4 s, p99
+// 14.7 s and max 18.3 s; tests/helpers/wait.js measured the same event from the
+// other side at p99 11.5 s, max 15.7 s. 30 s is a little over the worst of those
+// and is the number both of those helpers settled on. Raise it only against a
+// fresh measurement.
+const BOARD_ANSWER_TIMEOUT_MS = 30_000;
+const BOARD_POLL_MS = 100;
+
+// The most of an answer this CLI will hold (T-0397). The timeout above is an
+// INACTIVITY one on the socket, and inactivity is not size: a peer that dribbles
+// a gigabyte a chunk at a time never trips it and spends this process's memory
+// instead, which makes how much that is the peer's choice rather than ours.
+//
+// 1 MiB is the number readBounded() in server/model.js already keeps, against a
+// measurement here: the largest answer there is to read is the board's own page,
+// ui/index.html, 253,286 bytes on 2026-08-26. Four times the only body that
+// exists, so raising it needs a page that grew, not a bigger peer.
+const MAX_BOARD_RESPONSE_BYTES = 1024 * 1024;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// node:http rather than fetch, and `agent: false`, for the reason measured in
+// tools/task.mjs: a pooled socket still being torn down while the process left
+// aborted node itself on Windows with 0xC0000409. With no agent there is nothing
+// left holding the event loop, so this process exits on its own and every path
+// below sets process.exitCode instead of calling process.exit().
+function boardRequest(url, { method = 'GET', timeoutMs = BOARD_ANSWER_TIMEOUT_MS } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(url, { method, agent: false, timeout: timeoutMs }, (res) => {
+      // Buffers rather than setEncoding('utf8'): the cap is in bytes, and a
+      // decoded chunk cannot be counted in them without guessing at the
+      // multi-byte character a chunk boundary may have cut in half.
+      const chunks = [];
+      let bytes = 0;
+      res.on('data', (chunk) => {
+        bytes += chunk.length;
+        if (bytes > MAX_BOARD_RESPONSE_BYTES) {
+          // Destroyed rather than left to drain: nothing more is wanted from this
+          // connection, and reading it to the end is spending exactly what the
+          // cap is here to stop.
+          req.destroy();
+          reject(new Error(`its answer went past ${MAX_BOARD_RESPONSE_BYTES} bytes and was cut off unread`));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }));
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error(`no answer, and none for ${timeoutMs} ms`)));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+// Whether the board at that origin is really serving, which is the only thing
+// that may be reported as "up" (T-0325's lesson: a pid is not an answer).
+async function boardAnswers(url, timeoutMs = BOARD_ANSWER_TIMEOUT_MS) {
+  try {
+    const res = await boardRequest(url + '/', { timeoutMs });
+    return res.status === 200;
+  } catch {
+    return false;
+  }
+}
+
+function boardFail(reason, message, hint) {
+  const { BOARD_EXITS } = boardStatusModule();
+  console.error(`briefboard: ${message}`);
+  if (hint) console.error(`  ${hint}`);
+  process.exitCode = BOARD_EXITS[reason];
+}
+
+function statusCommand({ allProjects }) {
+  const { boardStatusReport, allBoardsReport } = boardStatusModule();
+  // Two readings, one renderer each. `--all-projects` is the one that can see a
+  // board whose project directory has been removed (T-0375); the default stays
+  // exactly what `node tools/task.mjs board` prints, byte for byte, because it
+  // is the same call.
+  const { lines, warnings } = allProjects ? allBoardsReport() : boardStatusReport(CWD);
+  for (const warning of warnings) console.error(warning);
+  for (const line of lines) console.log(line);
+}
+
+// The tail of the detached board's log from where this run started writing, so
+// the reason a board never came up is in front of whoever ran the command rather
+// than in a file they have to be told about twice.
+function logSince(file, offset) {
+  try {
+    const size = fs.statSync(file).size;
+    if (size <= offset) return '';
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buffer = Buffer.alloc(size - offset);
+      fs.readSync(fd, buffer, 0, buffer.length, offset);
+      return buffer.toString('utf8').trim();
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return '';
+  }
+}
+
+async function serveDetached({ port }) {
+  const { chooseBoard, displayPath } = boardStatusModule();
+  const { briefboardHome, logsDir } = traceModule();
+  const project = serveProject();
+  const { file: logFile, fd } = openDetachLog(logsDir());
+  fs.writeSync(fd, `=== briefboard serve --detach ${new Date().toISOString()} - project ${project} ===\n`);
+  const offset = fs.fstatSync(fd).size;
+  // Where the board will stand, and the whole of the second half of T-0378: a live
+  // process pins its working directory on Windows, so the board may not stand in
+  // the project it serves. briefboardHome() is the one directory that qualifies -
+  // it is briefboard's own, it already holds this board's registry entry and the
+  // log above, so it exists for as long as the board does, and nothing the board
+  // can be asked to remove is inside it. Not the project (that is the bug), not
+  // the package directory (`npm i -g briefboard` would then be blocked by a
+  // running board), not a temp directory (the machine sweeps it).
+  const home = briefboardHome();
+  fs.mkdirSync(home, { recursive: true });
+
+  const args = ['serve'];
+  if (port !== undefined) args.push('--port', port);
+  // The CLI re-invokes ITSELF rather than spawning server/server.js: which server
+  // a project runs, and whether briefboard may vouch for it, is decided in serve()
+  // and a second decision here would be a second answer to it.
+  //
+  // detached:true is what the whole command is for. On Windows libuv puts a
+  // non-detached child in a job object that dies with this process - the very
+  // mechanism server/sessions.js relies on for sessions - so without it the board
+  // would go down with the terminal that started it, which is the thing being
+  // fixed.
+  const child = spawn(process.execPath, [SELF, ...args], {
+    cwd: home,
+    // The project is an INPUT to the child now rather than something it infers
+    // from where it stands (serveProject): with the cwd moved out of the project,
+    // inference would serve briefboard's own home directory as if it were one.
+    env: { ...process.env, AGENTBOARD_ROOT: project },
+    detached: true,
+    stdio: ['ignore', fd, fd],
+    windowsHide: true,
+  });
+  fs.closeSync(fd);
+  child.unref();
+  let exited = null;
+  child.on('exit', (code, signal) => (exited = { code, signal }));
+  child.on('error', (err) => (exited = { code: null, signal: null, error: err.message }));
+
+  console.log(`briefboard serve --detach - project ${project}`);
+  // displayPath, not relTo: the log is outside the project now, and path.relative
+  // would render it as a climb through ../.. that nobody can read, let alone type.
+  // What is printed is the path openDetachLog created and the child is writing to.
+  console.log(`log: ${displayPath(project, logFile)}`);
+
+  const deadline = Date.now() + BOARD_ANSWER_TIMEOUT_MS;
+  for (;;) {
+    if (exited) {
+      const tail = logSince(logFile, offset);
+      boardFail(
+        'detach-failed',
+        `the board did not start: it exited with code ${exited.code}${exited.signal ? ` (${exited.signal})` : ''}` +
+          `${exited.error ? ` - ${exited.error}` : ''}. Nothing is running.`,
+        tail ? `it said:\n${tail}` : `nothing was written to ${displayPath(project, logFile)}`
+      );
+      return;
+    }
+    // The trace is how the board says which port it took - it may have been given
+    // one by the kernel or by the scan - and chooseBoard applies the same liveness
+    // rule every other reader does.
+    const seen = chooseBoard(project, { pid: child.pid });
+    // The attempt gets what is left of the budget and no more, so a board that
+    // accepts a connection and then says nothing cannot double the wait.
+    if (seen.url && (await boardAnswers(seen.url, Math.max(1, deadline - Date.now())))) {
+      console.log(`board pid ${child.pid} is up at ${seen.url}`);
+      console.log('it now outlives this terminal, and it holds the agent sessions it starts');
+      console.log(`until it is stopped: briefboard stop --pid ${child.pid}`);
+      return;
+    }
+    if (Date.now() >= deadline) {
+      // Not killed. The board may simply still be starting, and this command has
+      // no way to tell that from a board that will never answer; ending a process
+      // on that guess is how an agent gets orphaned (see the note above).
+      boardFail(
+        'detach-failed',
+        `the board process (pid ${child.pid}) did not answer within ${BOARD_ANSWER_TIMEOUT_MS} ms`,
+        'it was NOT killed - it may still be starting. Check "briefboard status", read ' +
+          `${displayPath(project, logFile)}, and stop it with "briefboard stop --pid ${child.pid}" when it answers.`
+      );
+      return;
+    }
+    await sleep(BOARD_POLL_MS);
+  }
+}
+
+/**
+ * Why `stop` refuses a pid it can see running elsewhere, instead of stopping it
+ * (T-0375). The registry is machine-wide now, so this command CAN reach a board
+ * of another project — and a pid is four digits somebody read off a screen. A
+ * stop that acted on a mistyped one would end a board nobody meant to touch, and
+ * the person would find out from the board that went missing. So the refusal
+ * stands and it names the way through, which is the part the old message did not
+ * have: without it, an orphaned board left the person with `netstat`.
+ */
+function noBoardMessage({ pid, allProjects, seen, displayPath }) {
+  if (pid !== null) {
+    return allProjects
+      ? `no board with pid ${pid} is running on this machine`
+      : `no board with pid ${pid} is running for this project`;
+  }
+  return allProjects
+    ? `no board is running on this machine: no live entry in ${seen.dir}`
+    : `no board is running for this project: no live entry in ${displayPath(CWD, seen.dir)}, and no session running either`;
+}
+
+function noBoardHint({ pid, allProjects, openAllBoards }) {
+  const tail = 'Nothing was stopped.';
+  if (allProjects) return `"briefboard status --all-projects" lists every board this machine knows of. ${tail}`;
+  const elsewhere = openAllBoards().traced;
+  const named = pid === null ? null : elsewhere.find((b) => b.pid === pid);
+  if (named) {
+    const where = named.projectState === 'present' || !named.project
+      ? named.project || 'a project its entry does not name'
+      : `${named.project}, which is no longer a project this machine holds`;
+    return (
+      `pid ${pid} is a board for ${where}, not for this one (${CWD}). Stop it with ` +
+      `"briefboard stop --pid ${pid} --all-projects". ${tail}`
+    );
+  }
+  if (elsewhere.length) {
+    return (
+      `this project is ${CWD}; "briefboard status" lists the boards filed under it, and ` +
+      `"briefboard status --all-projects" the boards of every project on this machine. ${tail}`
+    );
+  }
+  return `this project is ${CWD}; "briefboard status" lists the boards filed under it. ${tail}`;
+}
+
+async function stopCommand({ pid, allProjects }) {
+  const { chooseBoard, describeBoard, subjectOf, openAllBoards, sessionsOfBoard, displayPath } =
+    boardStatusModule();
+  const { sweepBoardTraces } = require(path.join(PKG_ROOT, 'server', 'trace.js'));
+  const { isProcessAlive, SHUTDOWN_KILL_MS, SHUTDOWN_RELEASE_MS } = require(
+    path.join(PKG_ROOT, 'server', 'sessions.js')
+  );
+  // A writing command is the right place to clear out the traces of boards that
+  // were killed before they could remove their own (server/trace.js).
+  sweepBoardTraces(CWD);
+
+  const seen = chooseBoard(CWD, { pid, allProjects });
+  if (seen.reason === 'no-board') {
+    boardFail('no-board', noBoardMessage({ pid, allProjects, seen, displayPath }), noBoardHint({ pid, allProjects, openAllBoards }));
+    return;
+  }
+  if (seen.reason === 'ambiguous-board') {
+    const listed = seen.traced
+      .map((b) => {
+        if (b.hostError) return `pid ${b.pid} (its address cannot be used)`;
+        return `pid ${b.pid}${b.port ? ` on ${b.host}:${b.port}` : ' (address unknown)'}`;
+      })
+      .concat(seen.untraced.map((p) => `pid ${p} (address unknown)`))
+      .join(', ');
+    boardFail(
+      'ambiguous-board',
+      `${seen.found} boards are running ${allProjects ? 'on this machine' : 'for this project'}: ${listed}`,
+      'stop will not guess which of them you mean; name it with --pid. Nothing was stopped.'
+    );
+    return;
+  }
+  if (seen.reason === 'board-unreachable') {
+    boardFail(
+      'board-unreachable',
+      `a board is running for this project (pid ${seen.pid}) but there is no address to ask it to stop on`,
+      seen.board
+        ? `${displayPath(CWD, seen.board.file)} ${
+            seen.board.hostError
+              ? `carries an address that cannot be used: ${seen.board.hostError}`
+              : 'carries no port'
+          }. Nothing was stopped.`
+        : `it is visible only through a session it started, so it predates briefboard ${seen.since} and ` +
+          'cannot say where it listens. Nothing was stopped.'
+    );
+    return;
+  }
+
+  // Read BEFORE the board is asked to go: afterwards there is nobody left to ask
+  // what it was holding, and a detached board is by definition one whose sessions
+  // the person typing this may not know about.
+  // The registry of the project the BOARD serves, not of the directory this
+  // command was run in: with --all-projects those are not the same project, and
+  // for a board whose project is gone there is no registry left to read at all.
+  const sessionRoot = seen.board.project || CWD;
+  const sessions = sessionsOfBoard(sessionRoot, seen.pid);
+  const named = sessions.map((s) => `${s.id} (${s.kind})`).join(', ');
+  console.log(describeBoard(seen.board, allProjects ? { subject: subjectOf(seen.board) } : {}));
+  console.log(
+    sessions.length
+      ? `  stopping it will end ${sessions.length} running session${sessions.length === 1 ? '' : 's'}: ${named}`
+      : '  no agent session is running under it'
+  );
+
+  let res;
+  try {
+    res = await boardRequest(`${seen.url}/api/shutdown`, { method: 'POST' });
+  } catch (e) {
+    boardFail(
+      'board-unreachable',
+      `the board at ${seen.url} (pid ${seen.pid}) did not answer: ${e.message}`,
+      'nothing was killed and nothing was stopped: a hard kill ends the session launcher and leaves the ' +
+        'agent under it running (server/sessions.js). Stop it from its own page, or from the terminal it runs in.'
+    );
+    return;
+  }
+  if (res.status !== 200) {
+    boardFail(
+      'board-unreachable',
+      `the board at ${seen.url} (pid ${seen.pid}) refused to stop: HTTP ${res.status} ${res.text.trim()}`,
+      'nothing was killed and nothing was stopped.'
+    );
+    return;
+  }
+
+  // The board answers the 200 before it does any of the work, so what is waited
+  // for here is the shutdown itself - and the bound is the sum of the two the
+  // board's own shutdown keeps (server/sessions.js), never a number of its own.
+  const budget = SHUTDOWN_KILL_MS + SHUTDOWN_RELEASE_MS;
+  const deadline = Date.now() + budget;
+  while (isProcessAlive(seen.pid)) {
+    if (Date.now() >= deadline) {
+      boardFail(
+        'board-not-gone',
+        `the board (pid ${seen.pid}) accepted the request to stop and was still running ${budget} ms later`,
+        'it was NOT killed. Check "briefboard status" again in a moment; a board that is still shutting ' +
+          'down is ending its sessions, and killing it there is what leaves an agent orphaned.'
+      );
+      return;
+    }
+    await sleep(BOARD_POLL_MS);
+  }
+  console.log(
+    sessions.length
+      ? `board pid ${seen.pid} stopped; ${sessions.length} session${sessions.length === 1 ? '' : 's'} ended: ${named}`
+      : `board pid ${seen.pid} stopped; no sessions were running under it`
+  );
+}
+
+// The scope flag both board-reading commands share (T-0375): every board on this
+// machine rather than the ones filed under this directory. Spelled with the word
+// `projects` on purpose — `--all` on a command that stops something reads as
+// "stop all of them", and this flag never widens WHAT is acted on, only WHERE it
+// is looked for.
+const ALL_PROJECTS_FLAG = '--all-projects';
+
+function parseStatusArgs(args) {
+  let allProjects = false;
+  for (const arg of args) {
+    if (arg !== ALL_PROJECTS_FLAG) throw new Error(`unknown option for status: ${arg}`);
+    allProjects = true;
+  }
+  return { allProjects };
+}
+
+function parseStopArgs(args) {
+  let pid = null;
+  let allProjects = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === ALL_PROJECTS_FLAG) {
+      allProjects = true;
+      continue;
+    }
+    const inline = arg.startsWith('--pid=') ? arg.slice('--pid='.length) : null;
+    if (arg !== '--pid' && inline === null) throw new Error(`unknown option for stop: ${arg}`);
+    const value = inline === null ? args[++i] : inline;
+    if (value === undefined) throw new Error('--pid requires a value');
+    if (!/^\d+$/.test(value.trim())) throw new Error(`--pid must be a process id: ${value}`);
+    pid = Number(value.trim());
+  }
+  // Refused rather than interpreted. Widened to the machine, `stop` with nothing
+  // named would have every board on it to choose between - and the one reading
+  // of `stop --all-projects` a person might expect is the one thing this command
+  // must never do.
+  if (allProjects && pid === null) {
+    throw new Error(`${ALL_PROJECTS_FLAG} says where to look, not what to stop: name the board with --pid`);
+  }
+  return { pid, allProjects };
+}
+
 function usageError(message) {
   console.error(`briefboard: ${message}`);
-  console.error('Usage: briefboard [init|update [--apply] [--force]|serve [--port N]|--version]');
+  console.error(
+    'Usage: briefboard [init|update [--apply] [--force]|serve [--port N] [--detach] [--agents]|' +
+      'status [--all-projects]|stop [--pid N] [--all-projects]|insights <command>|agents|--version]'
+  );
   process.exit(1);
 }
 
 const [cmd, ...args] = process.argv.slice(2);
 if (cmd === undefined || cmd === 'init') {
   init();
+} else if (['--help', '-h', 'help'].includes(cmd)) {
+  console.log(`BriefBoard keeps tasks, briefs and reviews in your project.
+
+Start in the root of a trusted Git project with Node.js 21 or later.
+  npx briefboard init       Add the board files. Check the list of skipped files.
+  npx briefboard serve      Open the printed URL and choose New task. Ctrl+C stops the board.
+
+Before staging files, add .briefboard/ to .gitignore and check what Git tracks.
+Commit the board files before starting workers.
+
+Optional agents
+  npx briefboard agents          Check for Codex, Claude Code and Kimi. This does not check sign-in.
+  npx briefboard agents --worker codex --reviewer claude --save
+  npx briefboard serve --agents  Start with saved roles. Dispatch may incur provider charges.
+
+Manage the board
+  npx briefboard status           List boards for this project.
+  npx briefboard stop             Stop a board for this project.
+  npx briefboard update           Preview changes. Add --apply to install updates.
+  npx briefboard insights status  Check local enrollment and storage. Collection is opt-in.
+  npx briefboard --version        Show the package version.
+
+Guides and troubleshooting https://github.com/shinKatana0/briefboard#readme`);
 } else if (cmd === 'update') {
   let options;
   try {
@@ -901,14 +1456,52 @@ if (cmd === undefined || cmd === 'init') {
   update(options);
 } else if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
   printVersion();
+} else if (cmd === 'agents') {
+  try {
+    const { agentsCommand } = await import('./agents.mjs');
+    agentsCommand(serveProject(), args);
+  } catch (e) {
+    usageError(termSafe(e.message));
+  }
 } else if (cmd === 'serve') {
   let options;
   try {
     options = parseServeArgs(args);
+    if (options.agents) {
+      const { configuredAgents } = await import('./agents.mjs');
+      Object.assign(process.env, configuredAgents(serveProject()));
+    }
+  } catch (e) {
+    usageError(termSafe(e.message));
+  }
+  // `await` at the top level of a module: the two board commands and the detach
+  // wait are asynchronous, and an unawaited call would let this process leave
+  // before the board it is waiting on had answered.
+  if (options.detach) await serveDetached(options);
+  else serve(options);
+} else if (cmd === 'status') {
+  let options;
+  try {
+    options = parseStatusArgs(args);
   } catch (e) {
     usageError(e.message);
   }
-  serve(options);
+  statusCommand(options);
+} else if (cmd === 'insights') {
+  try {
+    const { insightsCommand } = await import('./insights.mjs');
+    await insightsCommand(args);
+  } catch (e) {
+    usageError(e.code || 'insights: ' + e.message);
+  }
+} else if (cmd === 'stop') {
+  let options;
+  try {
+    options = parseStopArgs(args);
+  } catch (e) {
+    usageError(e.message);
+  }
+  await stopCommand(options);
 } else {
   usageError(`unknown command: ${cmd}`);
 }

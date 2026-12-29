@@ -191,7 +191,7 @@ describe('POST /api/shutdown', () => {
       t.skip('no non-loopback IPv4 interface on this machine');
       return;
     }
-    const server = await startServer({ HOST: '0.0.0.0' });
+    const server = await startServer({ AGENTBOARD_HOST: '0.0.0.0' });
 
     const res = await fetch(`http://${lan.address}:${server.port}/api/shutdown`, { method: 'POST' });
     assert.strictEqual(res.status, 403);

@@ -24,6 +24,7 @@ const { parseBacklog, serializeBacklog, addTask } = require('../server/parser.js
 const { validateBacklog } = require('../server/validate.js');
 const { writeBoardTrace, TRACE_SINCE } = require('../server/trace.js');
 const { tempDir } = require('./helpers/tmp.js');
+const { removeOrReport } = require('./helpers/rm.js');
 
 const CLI_PATH = path.join(__dirname, '..', 'tools', 'task.mjs');
 
@@ -35,7 +36,7 @@ function makeTmpRoot() {
 }
 
 afterEach(() => {
-  while (roots.length) fs.rmSync(roots.pop(), { recursive: true, force: true });
+  while (roots.length) removeOrReport(roots.pop());
 });
 
 function runCli(root, args) {
@@ -61,6 +62,10 @@ function task(id, over = {}) {
     labels: [],
     depends: [],
     profile: '',
+    // Written before T-0348 existed, so its exit from review was never recorded
+    // — which is what a task moved across the border by `archive` has to keep,
+    // rather than gaining a `0` that would claim it was accepted first time.
+    reworked: null,
     extra: {},
     description: '',
     ...over,

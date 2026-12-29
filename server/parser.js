@@ -2,6 +2,9 @@
 
 const fs = require('fs');
 const path = require('path');
+// Only for criterionHash() (T-0384): a change-detector over a criterion's text,
+// never a security boundary. See CRITERION_HASH_LEN for why 32 bits is enough.
+const crypto = require('crypto');
 
 const STATUSES = ['backlog', 'open', 'ready', 'in_progress', 'review', 'done', 'cancelled'];
 const PRIORITIES = ['Blocker', 'Critical', 'Major', 'Medium', 'Minor'];
@@ -45,7 +48,7 @@ const TRANSITIONS = {
 };
 
 // The fields this version understands; everything else field-shaped is unknown.
-const KNOWN_FIELDS = ['type', 'status', 'created', 'closed', 'briefs', 'labels', 'depends', 'profile'];
+const KNOWN_FIELDS = ['type', 'status', 'created', 'closed', 'briefs', 'labels', 'depends', 'profile', 'reworked'];
 
 // An unknown "- key: value" line survives a read-write cycle verbatim (T-0095).
 // briefboard versions read each other's files, and before this rule an older
@@ -62,6 +65,140 @@ function extraFields(fields) {
     if (!KNOWN_FIELDS.includes(key)) extra[key] = value;
   }
   return extra;
+}
+
+// ---------- fenced record stores (server/items.js, server/decisions.js) ----------
+// The on-disk format both append-only sibling stores share: a run of
+// ```json / ``` fenced blocks, each one pretty-printed JSON, appended and never
+// rewritten. One scanner here rather than two copies (T-0505) — the two loops
+// this replaces were character-for-character identical and had come to carry
+// the same defect, found independently in each store.
+const FENCED_STORE_OPEN = '```json';
+const FENCED_STORE_CLOSE = '```';
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * The READ side's vocabulary, and why it is not server/items.js's
+ * REFUSAL_REASONS (T-0548).
+ *
+ * Those six say a producer's SUBMISSION was refused: each names something the
+ * producer sent, each is the producer's own to repair, each is a 4xx, and
+ * tests/item-refusal.test.js holds the set closed by demanding a reachable
+ * acceptItem() case behind every code in it. A store that exists and cannot be
+ * read is none of that — nothing was submitted, nobody outside the machine can
+ * fix it, and the answer is a 5xx. Folding it into that set would make one
+ * closed vocabulary mean two different things.
+ */
+const STORE_READ_REASONS = Object.freeze({
+  STORE_UNREADABLE: 'store-unreadable',
+});
+
+/**
+ * A fenced store's text, with the one distinction both stores rest on:
+ *
+ *   - the file was never written (ENOENT) — an EMPTY store, and success. This
+ *     is what lets a project that has never received an item answer 200 with an
+ *     empty list, which is acceptance gate U2 (a Kanban-only user upgrades and
+ *     sees nothing new anywhere), so it is the branch this function exists to
+ *     keep unchanged;
+ *   - the file is there and the read failed — a stated refusal, thrown as an
+ *     error carrying `httpStatus` and `reason` so a route can answer it.
+ *
+ * The class, not the errno. EISDIR (a directory where the file should be) is
+ * what T-0548 reproduced, and EACCES, EPERM, EBUSY (a Windows file lock) and
+ * EIO all arrive here identically. The errno is put in the SENTENCE, because it
+ * is the one fact that tells a person which of them happened; it is
+ * deliberately not the code a program branches on, which would make the caller
+ * keep a rule per operating system.
+ *
+ * It throws rather than returning a third variant on purpose. A returned flag a
+ * caller forgets to check turns an unreadable store into an empty one — the
+ * exact confusion the third nav state was built to end, and silent. A thrown
+ * error a caller forgets to catch is loud.
+ */
+function readStoreText(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return null;
+    const err = new Error(
+      `${path.basename(file)} exists but could not be read (${e.code || e.message}); ` +
+        'the board cannot say what is in it'
+    );
+    err.httpStatus = 500;
+    err.reason = STORE_READ_REASONS.STORE_UNREADABLE;
+    err.cause = e;
+    throw err;
+  }
+}
+
+/**
+ * Every fenced JSON block in `text`, in file order, plus how many the scan
+ * could not read.
+ *
+ * The inner search for a block's closing fence stops at the next FENCE_OPEN as
+ * well as at FENCE_CLOSE (T-0505). Stopping only at FENCE_CLOSE — the pre-fix
+ * shape of this loop — let a block truncated mid-write (a crash mid-append,
+ * with the store still being appended to afterwards) run its search past its
+ * own missing close and consume a LATER, perfectly valid block's closing fence
+ * instead: the whole span between them then failed to parse as one, counted as
+ * a single unreadable block, and everything inside it — a record the caller had
+ * already been told was accepted and durably stored — vanished with no trace
+ * and no signal in the count. Stopping at the next FENCE_OPEN too means a
+ * truncated block ends where its own text ends: it is counted unreadable and
+ * the scan resumes AT that next fence-open, so the record after it is read as
+ * its own block, same as if nothing before it had been damaged.
+ *
+ * `unreadable` counts every fenced block this reader could not turn into a
+ * plain-object record — a truncated block, or one whose fences are intact but
+ * whose JSON is not. A count and never a silent skip: a read that quietly
+ * returns less looks exactly like a read that returned everything, which is
+ * the rule every reader in this project follows.
+ *
+ * Never rewrites or repairs anything — it only reads `text`. The stores this
+ * feeds stay append-only; a damaged block is left exactly where it is, on
+ * every future read, for as long as the file exists.
+ */
+function parseFencedBlocks(text) {
+  const lines = text.split('\n');
+  const records = [];
+  let unreadable = 0;
+  let i = 0;
+  while (i < lines.length) {
+    if (lines[i].trim() !== FENCED_STORE_OPEN) {
+      i++;
+      continue;
+    }
+    let end = i + 1;
+    while (
+      end < lines.length &&
+      lines[end].trim() !== FENCED_STORE_CLOSE &&
+      lines[end].trim() !== FENCED_STORE_OPEN
+    ) {
+      end++;
+    }
+    if (end >= lines.length || lines[end].trim() === FENCED_STORE_OPEN) {
+      // No close before EOF, or before the next block's own open: this block
+      // was truncated. Count it and resume AT the boundary that was hit, never
+      // past it, so a genuine next block is read as itself.
+      unreadable++;
+      i = end;
+      continue;
+    }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(lines.slice(i + 1, end).join('\n'));
+    } catch {
+      parsed = null;
+    }
+    if (isPlainObject(parsed)) records.push(parsed);
+    else unreadable++;
+    i = end + 1;
+  }
+  return { records, unreadable };
 }
 
 // ---------- labels (T-0279) ----------
@@ -140,6 +277,86 @@ function checkLabels(value) {
 }
 
 const HEADER_RE = /^## (T-\d{4})\s*·\s*(Blocker|Critical|Major|Medium|Minor)\s*·\s*(.+)$/;
+
+// What `created`/`closed` may say. PROTOCOL.md writes "YYYY-MM-DD HH:MM:SS", but
+// the time is optional: earlier briefboard versions wrote the date alone (18
+// values in this repository's own two files still are), and a task written by an
+// older version must not fail on a part that did not exist then.
+//
+// It lives here rather than in validate.js (where it was until T-0387) because
+// the parser is now the first reader to apply it, and two definitions of one
+// notion drift - measured on BRIEF_FILE_RE, which findBriefFile and validate
+// once answered differently.
+const DATE_RE = /^\d{4}-\d{2}-\d{2}( \d{2}:\d{2}:\d{2})?$/;
+const DATE_SHAPE = 'YYYY-MM-DD or YYYY-MM-DD HH:MM:SS';
+// The placeholder PROTOCOL.md gives `closed` while a task is still open. Not a
+// malformed stamp: it is the format saying "no date", and it round-trips as one.
+const NO_DATE = '—';
+
+// A stamp field, split into what this version can read as a date and what it
+// cannot. The unreadable text is kept (T-0095): `created` is the task's birth
+// date, and a version that erased every stamp it did not recognise would empty
+// the whole file on the first save - which is exactly what a downgrade did to
+// `- depends:` before that rule existed, and the stamp format has already
+// changed once (see DATE_RE above).
+//
+// So nothing downstream sees a non-date as a date - the UI does not render it,
+// the strips do not sort by it, the export does not carry it - and the file
+// keeps it verbatim until a human fixes it. `validate` is what says out loud
+// that it needs fixing.
+function readStamp(raw, { placeholder = null } = {}) {
+  const value = String(raw == null ? '' : raw).trim();
+  if (!value || value === placeholder) return { value: '', text: undefined };
+  if (DATE_RE.test(value)) return { value, text: undefined };
+  return { value: '', text: value };
+}
+
+// Both stamps' unreadable text, or undefined when there is none - absent rather
+// than empty so that a task with two readable stamps has exactly the shape it
+// had before this field existed, and every round-trip assertion on it still
+// compares equal.
+function stampText(created, closed) {
+  const out = {};
+  if (created.text !== undefined) out.created = created.text;
+  if (closed.text !== undefined) out.closed = closed.text;
+  return Object.keys(out).length ? out : undefined;
+}
+
+// The task's own value for a stamp. '' is what the parser leaves when it could
+// not read a date there, and equally what a writer leaves when it clears the
+// field - the two are one state, and everything below reads it through here so
+// that they stay one.
+function stampOwn(task, field) {
+  return task[field] == null ? '' : String(task[field]).trim();
+}
+
+// What a stamp field says right now: the value this version read, or - only
+// while that is still empty - the text it could not read. The kept text stands
+// for a value NOBODY has replaced, so a non-empty field, which is a writer's,
+// wins over it (T-0409). Pure: validate.js reads a stamp through this too, and
+// a validator must not change what it validates.
+function stampValue(task, field) {
+  const value = stampOwn(task, field);
+  if (value) return value;
+  const kept = task.stampText;
+  return kept && kept[field] !== undefined ? kept[field] : value;
+}
+
+// What serializeBacklog writes back for one stamp: stampValue, plus the drop.
+// Kept text that outlived the write replacing it is how every closing writer -
+// `task.mjs status ... done`, POST /done, /cancel - assigned the closing date
+// and then saved the old unreadable text over it, silently (T-0409). Dropped
+// here rather than merely outranked, so it cannot come back on a later save
+// once the field is cleared again: what a writer overwrote is gone, and only
+// text nobody has touched is still the file's to keep.
+function stampLine(task, field) {
+  const kept = task.stampText;
+  if (kept && kept[field] !== undefined && stampOwn(task, field)) {
+    delete kept[field];
+    if (!Object.keys(kept).length) delete task.stampText;
+  }
+  return stampValue(task, field);
+}
 // The single definition of "this line is a field": the parser, the escaping on
 // write, the unescaping on read and validate.js's raw scan all take it from
 // here, because a second copy would move the fields/description boundary in one
@@ -219,29 +436,46 @@ function parseBacklog(text) {
   }
   flush();
 
-  return tasks.map((t) => ({
-    id: t.id,
-    priority: PRIORITIES.includes(t.priority) ? t.priority : 'Medium',
-    title: t.title,
-    type: TASK_TYPES.includes(t.fields.type) ? t.fields.type : DEFAULT_TASK_TYPE,
-    status: STATUSES.includes(t.fields.status) ? t.fields.status : 'backlog',
-    created: t.fields.created || '',
-    closed: t.fields.closed && t.fields.closed !== '—' ? t.fields.closed : '',
-    briefs: (t.fields.briefs || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => BRIEF_ID_RE.test(s)),
-    labels: normalizeLabels(t.fields.labels),
-    depends: (t.fields.depends || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => TASK_ID_RE.test(s)),
-    // Never interpreted here: the set of legal values is declared by the user
-    // (BRIEFBOARD_PROFILES) and checked where a session is started (T-0108).
-    profile: (t.fields.profile || '').trim(),
-    extra: extraFields(t.fields),
-    description: t.description,
-  }));
+  return tasks.map((t) => {
+    // Clamped like every field beside them (T-0387): a value that is not a date
+    // is not a date for any reader, and the parser is where that is decided -
+    // the UI is one of several. What it cannot read is kept for the file, see
+    // readStamp.
+    const created = readStamp(t.fields.created);
+    const closed = readStamp(t.fields.closed, { placeholder: NO_DATE });
+    const kept = stampText(created, closed);
+    const task = {
+      id: t.id,
+      priority: PRIORITIES.includes(t.priority) ? t.priority : 'Medium',
+      title: t.title,
+      type: TASK_TYPES.includes(t.fields.type) ? t.fields.type : DEFAULT_TASK_TYPE,
+      status: STATUSES.includes(t.fields.status) ? t.fields.status : 'backlog',
+      created: created.value,
+      closed: closed.value,
+      briefs: (t.fields.briefs || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => BRIEF_ID_RE.test(s)),
+      labels: normalizeLabels(t.fields.labels),
+      depends: (t.fields.depends || '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter((s) => TASK_ID_RE.test(s)),
+      // Never interpreted here: the set of legal values is declared by the user
+      // (BRIEFBOARD_PROFILES) and checked where a session is started (T-0108).
+      profile: (t.fields.profile || '').trim(),
+      // null means "this backlog never recorded it", which is NOT the same fact as
+      // 0 ("recorded, and the card was never sent back") - see parseReworked and
+      // reworkRound. Anything unreadable reads as null rather than 0: a field we
+      // cannot parse is a field that says nothing, and pretending it said "never
+      // reworked" would be the over-count this record exists to end.
+      reworked: parseReworked(t.fields.reworked),
+      extra: extraFields(t.fields),
+      description: t.description,
+    };
+    if (kept) task.stampText = kept;
+    return task;
+  });
 }
 
 // What a FILE in doc/brief/ has to be called to be a brief: "<id>.md" or
@@ -387,6 +621,143 @@ function countReviewVerdicts(description) {
     .filter((line) => line.trim() === REVIEW_VERDICT_HEADING).length;
 }
 
+// ---------- the recorded rework count (T-0348) ----------
+
+// `- reworked: N` as a number, or null when the field is absent or unusable.
+//
+// The distinction between null and 0 is the whole point of this field, so it is
+// made here once. A backlog written before T-0348 has no line at all; a card
+// that HAS left review since carries one, and `0` on it is a statement — this
+// card was accepted the first time. Only the second supports an exact round.
+//
+// A negative number, a decimal, a word: null. There is no repair to attempt,
+// because a wrong count is indistinguishable from a right one downstream, and
+// falling back to the description is the honest reading of "I cannot read this".
+function parseReworked(raw) {
+  const text = String(raw == null ? '' : raw).trim();
+  if (!/^\d+$/.test(text)) return null;
+  const value = Number(text);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+// Writes down the `review -> to` transition the CALLER is about to perform, on a
+// task still in `review`. This is T-0348's fix, and the reason it is a recording
+// rather than better arithmetic: nothing in a description tells an amended
+// verdict from a second round, and no amount of counting headings can invent the
+// fact that was never written down.
+//
+// EVERY exit from review is stamped, not only the rework, and that is what makes
+// the record readable. An absent field cannot be told from "never sent back": a
+// brand-new card accepted first time and a card from a backlog written last
+// month both carry nothing. So `done` and `cancelled` stamp the count they leave
+// with — usually 0 — and the PRESENCE of the line is what tells reworkRound it
+// may stop guessing. Drop the stamp on the accepting path and this field records
+// only the cards that were reworked, which is exactly the half that was never in
+// doubt.
+//
+// Idempotent per transition, not per call: it adds one for each rework it is
+// told about, so it must be called once, where the status is written, and
+// nowhere else.
+function recordReviewExit(task, to) {
+  if (!task || task.status !== 'review' || to === 'review') return;
+  const current = Number.isSafeInteger(task.reworked) && task.reworked >= 0 ? task.reworked : 0;
+  task.reworked = to === 'in_progress' ? current + 1 : current;
+}
+
+// Puts the count back exactly as it was, for a dispatch that wrote the
+// transition and then failed to start a session (rollBackDispatch, T-0325).
+// Without it a board that could not create a worktree would leave the card back
+// in `review` carrying a round it never went through — the same over-count as
+// before, from a new direction.
+//
+// It restores the VALUE the caller captured rather than subtracting one, and
+// that is not a refinement: a card that had never been stamped must go back to
+// having NO line, and subtracting one from the fresh `1` leaves `0`, which is a
+// line and a statement. Measured — a refused rework left `- reworked: 0` on a
+// card that had never been to review, and the suite's byte-identical assertion
+// on a rolled-back dispatch is what caught it.
+function restoreReviewExit(task, previous) {
+  if (!task) return;
+  task.reworked = Number.isSafeInteger(previous) && previous >= 0 ? previous : null;
+}
+
+// Which round of work a task is on. A task nobody has sent back is on round 1,
+// which is the ordinary case — the number is worth showing only above it.
+//
+// DERIVED, AND STORED NOWHERE (T-0329 decision 6, T-0343). The description is
+// already the record; a backlog field would be a second, hand-maintained source
+// for a fact these two lines compute, and a compatibility question between
+// parser versions on top of that. Nothing can drift because there is nothing to
+// drift from.
+//
+// Why the verdict count is the source:
+//
+//   `rework` FOLLOWS a verdict — the reviewer judged the work and sent it back —
+//   so it begins a new round, and the count it reads has just grown by one.
+//   `resume` follows NOTHING: it puts a worker back on a card whose session died
+//   (T-0333), no verdict was written, nothing was judged, and no round ended. So
+//   a resumed session must not move this number, and it does not, because it
+//   writes no verdict for the count to see.
+//
+// WHY THE STATUS IS READ TOO, which is the part a plain `verdicts + 1` gets
+// wrong. The last verdict on a card that is CLOSED is the one that accepted it —
+// it ended the round, it did not begin another. Counting it as a new round marks
+// every card ever reviewed, including every card accepted first time: measured on
+// this project's own backlog, `verdicts + 1 > 1` selected 61 of 345 tasks, and
+// T-0326 (accepted and merged on its first review) came out indistinguishable
+// from T-0335 and T-0336 — the two cards T-0343's own brief cites as the ones
+// that went badly. A marker that lights on success and failure alike reports
+// nothing.
+//
+// So an unclosed card has a round in progress that nothing has judged yet, and a
+// closed one does not. `rework` is unaffected and must stay so: it computes this
+// while the task is still `review`, before it writes `in_progress`, so it reads
+// verdicts + 1 exactly as it did before this function existed (T-0329).
+//
+// WHAT THE FALLBACK CANNOT KNOW, measured rather than assumed, and why the
+// recorded field above exists (T-0348). The description records verdicts, not
+// rounds, and a SECOND verdict heading is not always a second review: on this
+// backlog the three cards the count selected are T-0294, which genuinely went
+// round three times ("Review 2", "Review 3"), and T-0285 and T-0296, where the
+// reviewer appended a correction and a held-over test result under a second
+// `### Review verdict` heading without the card ever going back to a worker.
+// Nothing in a description tells an addendum from a re-review, so counting
+// headings over-counts by one for every card whose verdict was amended in place.
+//
+// So the transition itself is now written down, by whoever performs it, and this
+// function prefers that record whenever a card carries one. The number is
+// therefore EXACT for every card that has left review since T-0348, and remains
+// the old approximation for the cards that had already closed — including
+// T-0285 and T-0296, which are left as they are on purpose (see below). Read an
+// approximated number as "worth a look", never as a count to act on.
+//
+// The two are not distinguished at the call sites and must not be: a consumer
+// that had to ask "is this one exact?" would be a second copy of this rule.
+//
+// THE ONE CARD THE RECORD STILL CANNOT HELP is one sitting in `review` right now
+// whose verdict was amended before it moved anywhere: it has not left review, so
+// nothing has been stamped, and the fallback reads the addendum as a round. It
+// corrects itself the moment the card moves, and the alternative — recording
+// something when a VERDICT is written — would put the board back in the business
+// of guessing what a heading meant.
+//
+// Read it as an instrument for judging BRIEFS, not workers. A card on its third
+// round is rarely a worker problem: twice in one day a brief asserted a mechanism
+// the code did not have, and once it asked for a check that could not be built
+// honestly — each surfaced as more work for somebody else. Three rounds means
+// look at the card, not at the worker.
+function reworkRound(task) {
+  if (!task) return 1;
+  // The recorded count answers on its own, and the status is not consulted: a
+  // card sent back twice is on round 3 whether it is still being worked on or
+  // was accepted afterwards. The status only ever existed here to patch up what
+  // the heading count could not see.
+  if (Number.isSafeInteger(task.reworked) && task.reworked >= 0) return task.reworked + 1;
+  const verdicts = countReviewVerdicts(task.description);
+  const judged = CLOSED_STATUSES.includes(task.status);
+  return verdicts + (judged ? 0 : 1) || 1;
+}
+
 // Order, not presence (T-0114). An answer written below the questions closes
 // them, so the marker is lit only while the questions section is the last of the
 // two - otherwise a long-answered section lights the card again the moment the
@@ -432,6 +803,11 @@ function stripWorkerReports(description) {
   const lines = source.split('\n');
   const kept = [];
   const headings = [];
+  // What was taken out, section by section, heading included (T-0350). The
+  // acceptance-review operation reads exactly these sections, and it must not
+  // carry a second definition of what one is: "the report" would then mean two
+  // different spans of text depending on who asked.
+  const removed = [];
   let sections = 0;
   for (let i = 0; i < lines.length; ) {
     const name = sectionHeadingName(lines[i], WORKER_REPORT_SECTIONS);
@@ -442,18 +818,36 @@ function stripWorkerReports(description) {
     }
     sections++;
     if (!headings.includes(name)) headings.push(name);
-    i = sectionEnd(lines, i);
+    const end = sectionEnd(lines, i);
+    removed.push(lines.slice(i, end).join('\n').replace(/\s+$/, ''));
+    i = end;
   }
   const text = kept.join('\n').replace(/\s+$/, '');
   return {
     description: text,
     sections,
     headings,
+    removed,
     bytes: Buffer.byteLength(source) - Buffer.byteLength(text),
   };
 }
 
 // ---------- appending to a description (T-0098) ----------
+
+// Put `body` at the end of the section whose heading is line `at`, and return
+// the description that makes. Trailing blank lines belong to the gap before the
+// next heading rather than to the section, so the new text goes above them.
+//
+// Shared by the two appenders below rather than written out twice: they were
+// identical to the character, which is how a mutation aimed at one of them
+// silently landed on the other while proving T-0384's tests (the four lines
+// matched in appendDescriptionSection first, and the run stayed green).
+function spliceIntoSection(lines, at, body) {
+  let end = sectionEnd(lines, at);
+  while (end > at + 1 && lines[end - 1].trim() === '') end--;
+  lines.splice(end, 0, '', body);
+  return lines.join('\n');
+}
 
 // Add `text` under the "### <heading>" section of a task description: the section
 // is created at the end when absent and reused when already there, so calling
@@ -478,12 +872,340 @@ function appendDescriptionSection(description, heading, text) {
     const head = lines.join('\n').replace(/\s+$/, '');
     return (head ? head + '\n\n' : '') + title + '\n' + body;
   }
-  // Trailing blank lines belong to the gap before the next heading, not to the
-  // section, so the new text goes above them.
-  let end = sectionEnd(lines, at);
-  while (end > at + 1 && lines[end - 1].trim() === '') end--;
-  lines.splice(end, 0, '', body);
-  return lines.join('\n');
+  return spliceIntoSection(lines, at, body);
+}
+
+// ---------- the per-criterion review record (T-0384) ----------
+
+// Until this section existed, the chain the record is supposed to hold —
+// criterion, evidence, review, decision — was four prose sections and one
+// status, and only the status was machine-readable. A reviewer could write
+// "passed" in a paragraph; nothing could say WHICH criterion was satisfied,
+// which was not, and which had insufficient evidence, and nothing could say what
+// any of those rested on.
+//
+// What lives here is the smallest thing that makes those three distinguishable
+// and durable. It is NOT a provenance framework, and three things it deliberately
+// does not do are as much part of the design as what it does:
+//
+//   - no model writes a row. An `ai` evidence reference points AT an audit
+//     record; it is not a verdict, and there is no path from a model's answer to
+//     one (asserted structurally in tests/review-record.test.js, not by this
+//     comment);
+//   - `done` is not gated on a complete record. What the record must do instead
+//     is make the ABSENCE visible - reviewCoverage() below is that;
+//   - the checkboxes in a brief are never ticked. The brief states what was
+//     asked, the record states what was found, and writing the second into the
+//     first destroys the first.
+const REVIEW_RECORD_SECTION = 'Review record';
+
+// The heading a record lives under, numbered because a second review round opens
+// a second record rather than growing the first. The number is followed by end
+// of line or by decoration - "### Review record 2 (after rework)" is still record
+// 2 - by the rule sectionHeadingName() already applies to the worker report: what
+// follows the name is a label, and only a letter or a digit would make it a
+// different heading. Reading a decorated heading matters more than writing one:
+// a heading a human labelled that this reader did not recognize would hide every
+// row under it, silently.
+const REVIEW_RECORD_HEADING_RE = /^### Review record (\d+)(?![\p{L}\p{N}])/u;
+
+// The three things a row may say, and the third one is the point: it is the
+// state a control surface must be able to hold and could not - until now it was
+// either absorbed into a paragraph or not said at all. The AI operation has had
+// that verdict since T-0350; the human side did not.
+const REVIEW_VERDICTS = ['satisfied', 'not-satisfied', 'insufficient-evidence'];
+
+// The epistemic class of an evidence reference is a property of its TYPE, fixed
+// here, and never a field a writer fills in. That is the whole mechanism: with
+// no slot for it in a row, "reported" cannot be promoted to "observed" by
+// whoever is typing, and a `class` planted in a row by hand is read back as a
+// foreign key that changes nothing (readEvidence below).
+//
+// The types are the things this project ALREADY holds as separate objects, so a
+// row references one instead of copying it - a copy would be a second source of
+// truth, and this codebase has spent cards removing those.
+const EVIDENCE_CLASSES = Object.freeze({
+  // a "### Worker report" section on the card: what the worker SAYS it did.
+  report: 'REPORTED',
+  // a session record - its id, its exit code, its log. The one that says whether
+  // the run even succeeded.
+  session: 'OBSERVED',
+  // a branch, a merge, a worktree state.
+  git: 'OBSERVED',
+  // a path, with the commit it is read at.
+  artifact: 'OBSERVED',
+  // a statement by a person.
+  user: 'REPORTED',
+  // a model reading, with its audit record. Never sufficient on its own, and
+  // never a verdict - see the header of this section.
+  ai: 'AI_INFERRED',
+});
+const EVIDENCE_TYPES = Object.freeze(Object.keys(EVIDENCE_CLASSES));
+
+// What a type this version does not know reads as. Fail closed: an unknown type
+// is not quietly treated as observed, and it is not dropped either - the
+// reference survives (T-0095's rule) while its class says it cannot be placed.
+const UNKNOWN_EVIDENCE_CLASS = 'UNKNOWN';
+
+function evidenceClass(type) {
+  return Object.hasOwn(EVIDENCE_CLASSES, type) ? EVIDENCE_CLASSES[type] : UNKNOWN_EVIDENCE_CLASS;
+}
+
+// How much of the criterion's text goes into the row. 32 bits, and that is
+// enough because of what the hash is FOR: it is a change-detector over the ten
+// or so criteria of one brief, not a security boundary and not an identifier.
+// The pair (brief id, index) is what addresses a criterion; the hash only has to
+// make an edit VISIBLE, and an accidental collision inside one brief at this
+// length is a chance of about 1 in 10^8 per pair. Nothing here defends against
+// somebody choosing a colliding text on purpose - a person who can edit the
+// brief can also edit the record beside it.
+const CRITERION_HASH_LEN = 8;
+
+// The text is normalized the way extractCriteria() already hands it over -
+// whitespace collapsed - so that re-wrapping a criterion's lines in the brief
+// does not read as a change to what it asks for.
+function criterionHash(text) {
+  const normalized = String(text == null ? '' : text).replace(/\s+/g, ' ').trim();
+  return crypto.createHash('sha256').update(normalized, 'utf8').digest('hex').slice(0, CRITERION_HASH_LEN);
+}
+
+// The keys this version writes and understands. Anything else found in a row is
+// reported as foreign and left alone: a record written by a version that knows a
+// field this one does not must survive a read-write cycle unchanged, which is
+// the T-0095 rule that has already saved this project's dependency graph once.
+// Nothing here ever rewrites a block that is already in the description - a row
+// is appended, and appending cannot lose a field it cannot read.
+const REVIEW_ROW_KEYS = ['brief', 'criterion', 'hash', 'verdict', 'reasoning', 'evidence', 'reviewed'];
+const EVIDENCE_KEYS = ['type', 'ref', 'at'];
+
+const REVIEW_FENCE_OPEN = '```json';
+const REVIEW_FENCE_CLOSE = '```';
+
+// A row as it is stored: a fenced JSON block, pretty-printed so a person reading
+// doc/backlog.md on GitHub can read it too.
+//
+// Pretty-printing is also what makes the block safe to put in a description.
+// Every line of it either starts with a brace or with spaces, and every value a
+// caller supplies is inside a JSON string, where JSON.stringify has already
+// turned a newline into an escape. So no reasoning text, however it was typed,
+// can produce a line that looks like a task header, a field line or a fence.
+function formatReviewRow(row) {
+  return `${REVIEW_FENCE_OPEN}\n${JSON.stringify(row, null, 2)}\n${REVIEW_FENCE_CLOSE}`;
+}
+
+// A row in the one key order this version writes, so two rows written a month
+// apart differ only where they say different things.
+function buildReviewRow({ brief, criterion, hash, verdict, reasoning, evidence, reviewed }) {
+  return {
+    brief: String(brief),
+    criterion: Number(criterion),
+    hash: String(hash),
+    verdict: String(verdict),
+    reasoning: String(reasoning),
+    evidence: (evidence || []).map((e) => {
+      const out = { type: String(e.type), ref: String(e.ref) };
+      // Written only when there is one, for `depends`'s reason: an empty key on
+      // every reference is noise in a file people read by eye. `at` is the
+      // commit an artifact is read at, and only an artifact has one.
+      if (e.at) out.at = String(e.at);
+      return out;
+    }),
+    reviewed: String(reviewed),
+  };
+}
+
+// One evidence reference as this version reads it. `class` is DERIVED from the
+// type every single time and is never taken from the data - a `"class"` key
+// found in the block lands in `foreign` instead, where it is visible and inert.
+// That is the guarantee stated at the top of this section, implemented as an
+// absence of a code path rather than as a validation somebody can forget.
+function readEvidence(raw) {
+  const type = typeof raw.type === 'string' ? raw.type : '';
+  return {
+    type,
+    ref: typeof raw.ref === 'string' ? raw.ref : '',
+    at: typeof raw.at === 'string' ? raw.at : '',
+    class: evidenceClass(type),
+    foreign: Object.keys(raw).filter((k) => !EVIDENCE_KEYS.includes(k)),
+  };
+}
+
+// One row. Every field is checked against the shape this version writes, and a
+// field that fails the check reads as absent (null / '') rather than as itself:
+// a verdict outside REVIEW_VERDICTS is not a verdict, and pretending otherwise
+// is how a typo becomes an acceptance.
+function readReviewRow(raw) {
+  const evidence = Array.isArray(raw.evidence) ? raw.evidence : [];
+  return {
+    brief: typeof raw.brief === 'string' ? raw.brief : '',
+    criterion: Number.isSafeInteger(raw.criterion) && raw.criterion > 0 ? raw.criterion : null,
+    hash: typeof raw.hash === 'string' ? raw.hash : '',
+    verdict: REVIEW_VERDICTS.includes(raw.verdict) ? raw.verdict : null,
+    reasoning: typeof raw.reasoning === 'string' ? raw.reasoning : '',
+    reviewed: typeof raw.reviewed === 'string' ? raw.reviewed : '',
+    evidence: evidence
+      .filter((e) => e !== null && typeof e === 'object' && !Array.isArray(e))
+      .map(readEvidence),
+    foreign: Object.keys(raw).filter((k) => !REVIEW_ROW_KEYS.includes(k)),
+  };
+}
+
+/**
+ * Every "### Review record N" section of a description, in document order, each
+ * with the rows it carries.
+ *
+ * `unreadable` counts the fenced blocks under a record heading that this version
+ * could not parse - a truncated block, a hand-edit that broke the JSON. It is a
+ * count and not a silent skip for the reason every reader in this file returns
+ * what it left out: a read that quietly returns less looks exactly like a read
+ * that returned everything.
+ */
+function parseReviewRecords(description) {
+  const lines = String(description == null ? '' : description).split('\n');
+  const records = [];
+  let current = null;
+  let i = 0;
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+    const heading = REVIEW_RECORD_HEADING_RE.exec(trimmed);
+    if (heading) {
+      current = { number: Number(heading[1]), rows: [], unreadable: 0 };
+      records.push(current);
+      i++;
+      continue;
+    }
+    // Any other heading ends the section, by sectionEnd()'s rule.
+    if (/^#{1,3} \S/.test(lines[i])) {
+      current = null;
+      i++;
+      continue;
+    }
+    if (current && trimmed === REVIEW_FENCE_OPEN) {
+      let end = i + 1;
+      while (end < lines.length && lines[end].trim() !== REVIEW_FENCE_CLOSE && !/^#{1,3} \S/.test(lines[end])) {
+        end++;
+      }
+      if (end >= lines.length || lines[end].trim() !== REVIEW_FENCE_CLOSE) {
+        current.unreadable++;
+        i = end;
+        continue;
+      }
+      let parsed = null;
+      try {
+        parsed = JSON.parse(lines.slice(i + 1, end).join('\n'));
+      } catch {
+        parsed = null;
+      }
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        current.rows.push(readReviewRow(parsed));
+      } else {
+        current.unreadable++;
+      }
+      i = end + 1;
+      continue;
+    }
+    i++;
+  }
+  return records;
+}
+
+/** The highest record number a description carries, or 0 when it carries none. */
+function lastReviewRecordNumber(description) {
+  return parseReviewRecords(description).reduce((max, r) => Math.max(max, r.number), 0);
+}
+
+/**
+ * `description` with one more row under "### Review record <number>", creating
+ * that section at the end when it is not there yet.
+ *
+ * Append-only, like every other write to a description in this file - and here
+ * that is not only politeness towards other agents' prose. Nothing rewrites a
+ * block that already exists, so a field this version cannot read cannot be lost
+ * by a write it was not part of.
+ *
+ * The section is found by REVIEW_RECORD_HEADING_RE and not by an exact title,
+ * so a heading somebody labelled ("### Review record 2 - after rework") is added
+ * to rather than duplicated.
+ */
+function appendReviewRow(description, number, row) {
+  const body = formatReviewRow(row);
+  const lines = String(description == null ? '' : description).split('\n');
+  const at = lines.findIndex((line) => {
+    const m = REVIEW_RECORD_HEADING_RE.exec(line.trim());
+    return m !== null && Number(m[1]) === number;
+  });
+  if (at === -1) {
+    const head = lines.join('\n').replace(/\s+$/, '');
+    return (head ? head + '\n\n' : '') + `### ${REVIEW_RECORD_SECTION} ${number}\n\n` + body;
+  }
+  return spliceIntoSection(lines, at, body);
+}
+
+/**
+ * What the records say about the criteria of one brief - and, just as much, what
+ * they do not say.
+ *
+ * `criteria` is the brief's criteria in order, as extractCriteria() produces
+ * them. It is passed IN rather than read here: that reader lives in
+ * server/acceptance-review.js, which requires this file, and a second definition
+ * of "what a criterion is" is exactly what stripWorkerReports() exists not to be.
+ *
+ * The three states a criterion can be in:
+ *
+ *   reviewed  - a row addresses it and the criterion's text still hashes to what
+ *               that row was written against;
+ *   stale     - a row addresses it and the text has changed since. Its verdict is
+ *               NOT reported: it was a judgement about text that no longer
+ *               stands, and presenting it as a verdict about the new text is the
+ *               precise failure the hash exists to prevent;
+ *   uncovered - no row addresses it at all.
+ *
+ * `unevidenced` is the fail-closed half of the card: a decision reached with no
+ * evidence at all is allowed and is recorded AS SUCH, so that it cannot be
+ * mistaken for one reached with evidence.
+ */
+function reviewCoverage(records, criteria, briefId) {
+  const texts = Array.isArray(criteria) ? criteria : [];
+  const rows = [];
+  for (const record of records) {
+    for (const row of record.rows) {
+      if (briefId && row.brief !== briefId) continue;
+      rows.push({ ...row, record: record.number });
+    }
+  }
+  const items = texts.map((text, idx) => {
+    const n = idx + 1;
+    const hash = criterionHash(text);
+    const mine = rows.filter((r) => r.criterion === n);
+    // A later row supersedes an earlier one: rows arrive in document order, and
+    // a second review round is written below the first.
+    const current = mine.filter((r) => r.hash === hash);
+    const last = current.length ? current[current.length - 1] : null;
+    return {
+      criterion: n,
+      hash,
+      state: last ? 'reviewed' : mine.length ? 'stale' : 'uncovered',
+      verdict: last ? last.verdict : null,
+      rows: mine.length,
+      stale: mine.length - current.length,
+      evidence: last ? last.evidence.map((e) => ({ type: e.type, class: e.class })) : [],
+      record: last ? last.record : null,
+    };
+  });
+  // Rows that address no criterion this brief has any more: the brief was
+  // shortened, or the index was never valid. Visible for the same reason
+  // `unreadable` is a count.
+  const unattached = rows.filter((r) => r.criterion === null || r.criterion > texts.length).length;
+  return {
+    brief: briefId || '',
+    criteria: texts.length,
+    items,
+    covered: items.filter((c) => c.state === 'reviewed').length,
+    uncovered: items.filter((c) => c.state === 'uncovered').map((c) => c.criterion),
+    stale: items.filter((c) => c.state === 'stale').map((c) => c.criterion),
+    unevidenced: items.filter((c) => c.state === 'reviewed' && c.evidence.length === 0).map((c) => c.criterion),
+    unattached,
+  };
 }
 
 // ---------- dependencies (T-0087) ----------
@@ -614,8 +1336,11 @@ function serializeBacklog(tasks, preamble) {
         `## ${t.id} · ${t.priority} · ${t.title}`,
         `- type: ${t.type}`,
         `- status: ${t.status}`,
-        `- created: ${t.created}`,
-        `- closed: ${t.closed || '—'}`,
+        // What was read, verbatim when this version could not read it as a date
+        // (stampLine). A stamp it does not understand is still the file's, and
+        // saving is not the moment to delete it.
+        `- created: ${stampLine(t, 'created')}`,
+        `- closed: ${stampLine(t, 'closed') || NO_DATE}`,
         `- briefs: ${t.briefs.join(', ')}`,
       ];
       // Optional for the same reason as `depends` below, and doubly so: most
@@ -629,6 +1354,12 @@ function serializeBacklog(tasks, preamble) {
       // default profile, and an empty line on every one of them would rewrite
       // every existing backlog on the first save.
       if (t.profile) lines.push(`- profile: ${t.profile}`);
+      // Written whenever it is a number, `0` INCLUDED — the presence of this
+      // line is the record, and a falsy check here would drop exactly the stamp
+      // that says "accepted first time" (T-0348). Absent stays absent, so no
+      // existing backlog is rewritten by this field appearing in the parser.
+      if (Number.isSafeInteger(t.reworked) && t.reworked >= 0)
+        lines.push(`- reworked: ${t.reworked}`);
       for (const [key, value] of Object.entries(t.extra || {})) {
         lines.push(value === '' ? `- ${key}:` : `- ${key}: ${value}`);
       }
@@ -795,7 +1526,10 @@ function withFileLock(targetPath, fn) {
 // leaves the file untouched - that is how a caller aborts a write when a
 // precondition fails.
 function updateBacklog(backlogPath, mutate) {
-  return withFileLock(backlogPath, () => {
+  const { trackingBacklog, observeBacklog } = require('./insights');
+  let observation;
+  let observedTasks;
+  const outcome = withFileLock(backlogPath, () => {
     let text = '';
     try {
       text = fs.readFileSync(backlogPath, 'utf8');
@@ -803,10 +1537,14 @@ function updateBacklog(backlogPath, mutate) {
       if (e.code !== 'ENOENT') throw e;
     }
     const tasks = parseBacklog(text);
+    observation = trackingBacklog(backlogPath, tasks);
     const result = mutate(tasks);
     atomicWrite(backlogPath, serializeBacklog(tasks, parsePreamble(text)));
+    observedTasks = tasks;
     return result;
   });
+  observeBacklog(observation, observedTasks);
+  return outcome;
 }
 
 // ---------- the closed-task archive (T-0156) ----------
@@ -962,6 +1700,9 @@ function addTask(backlogPath, { title, type, priority, description, labels } = {
       labels: cleanLabels,
       depends: [],
       profile: '',
+      // A card that has never been to review has nothing recorded about leaving
+      // it. `0` here would claim it was accepted first time before anyone looked.
+      reworked: null,
       extra: {},
       description: cleanDescription,
     });
@@ -975,6 +1716,11 @@ module.exports = {
   serializeBacklog,
   DEFAULT_PREAMBLE,
   ARCHIVE_PREAMBLE,
+  FENCED_STORE_OPEN,
+  FENCED_STORE_CLOSE,
+  STORE_READ_REASONS,
+  readStoreText,
+  parseFencedBlocks,
   nowStamp,
   localStamp,
   STATUSES,
@@ -989,6 +1735,10 @@ module.exports = {
   TRANSITIONS,
   HEADER_RE,
   FIELD_RE,
+  DATE_RE,
+  DATE_SHAPE,
+  NO_DATE,
+  stampValue,
   BRIEF_ID_RE,
   BRIEF_FILE_RE,
   TASK_ID_RE,
@@ -1008,7 +1758,28 @@ module.exports = {
   awaitsAnswer,
   hasSessionQuestions,
   countReviewVerdicts,
+  reworkRound,
+  recordReviewExit,
+  restoreReviewExit,
+  parseReworked,
   appendDescriptionSection,
+  REVIEW_RECORD_SECTION,
+  REVIEW_RECORD_HEADING_RE,
+  REVIEW_VERDICTS,
+  EVIDENCE_CLASSES,
+  EVIDENCE_TYPES,
+  UNKNOWN_EVIDENCE_CLASS,
+  evidenceClass,
+  CRITERION_HASH_LEN,
+  criterionHash,
+  REVIEW_ROW_KEYS,
+  EVIDENCE_KEYS,
+  formatReviewRow,
+  buildReviewRow,
+  parseReviewRecords,
+  lastReviewRecordNumber,
+  appendReviewRow,
+  reviewCoverage,
   blockingDependencies,
   dependencyCycles,
   findBriefFile,

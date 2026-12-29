@@ -47,14 +47,38 @@ const { removeTree } = require('./rm.js');
 
 const created = new Set();
 
+// WHAT THE NAME CARRIES, and why (T-0451). The killed process above is the one
+// case neither the hook nor the exit handler reaches, and until this nothing
+// could clean up after it either: `briefboard-<prefix>-<random>` said nothing
+// about whose directory it was, and a sweep by AGE cannot tell a directory a
+// LIVE run is using from one a killed run abandoned — the wrong guess deletes a
+// running suite's fixtures. Measured on this machine on 2026-08-27, that is 1944
+// directories in %TEMP%, 953 of them from one day of three workers running
+// suites here.
+//
+// So the name carries the pid of the process that made it, and tools/test-run.mjs
+// removes, at the start of a run, only the ones whose pid is gone: liveness and
+// never age, the same rule as the run queue (T-0428) and the board registry.
+// tests/test-run.test.js pins the two spellings against each other by making a
+// directory through this helper and matching it with the wrapper's own pattern.
+//
+// The project prefix is put on where a caller left it off, and so is the
+// separating `-`: a sweep can only remove what it recognizes, so no call site
+// gets to opt out of being recognized by how it spelled its prefix.
+const PID_TAG = `pid${process.pid}-`;
+
 /**
  * `fs.mkdtempSync(path.join(os.tmpdir(), prefix))`, with the directory written
- * down so that the end of this test file removes it. The path is handed back
- * exactly as mkdtemp made it — a caller that needs the resolved one wraps this
- * call in `fs.realpathSync`, and the directory is the same either way.
+ * down so that the end of this test file removes it, and this process's pid in
+ * its name so that a run this process never lives to finish can be swept later.
+ * The path is handed back exactly as mkdtemp made it — a caller that needs the
+ * resolved one wraps this call in `fs.realpathSync`, and the directory is the
+ * same either way.
  */
 function tempDir(prefix) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const named = prefix.startsWith('briefboard-') ? prefix : `briefboard-${prefix}`;
+  const stem = named.endsWith('-') ? named : `${named}-`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `${stem}${PID_TAG}`));
   created.add(dir);
   return dir;
 }

@@ -1,13 +1,8 @@
 English | [Русский](guide.ru.md) | [日本語](guide.ja.md)
 
-# briefboard — User Guide
+# BriefBoard user guide
 
-This is the detailed, step-by-step guide: from installing briefboard to running
-it every day. The [README](../../README.md) is the short "what/why + quick
-start" overview; this document goes further and walks through the whole
-workflow. Technical terms, file names, commands, and environment variables are
-kept verbatim (in Latin script) throughout, because that is exactly what you
-type.
+[First run](start.en.md) · [Six workflows and agent setup](workflows.en.md) · [Insights](insights.en.md) · [Screenshots](gallery.md)
 
 ## Table of contents
 
@@ -26,61 +21,26 @@ type.
 
 ## 1. Introduction — what is briefboard
 
-briefboard (formerly named `agentboard`) is a lightweight kanban
-board plus a command-line tool that makes AI coding agents run their work
-through a strict, explicit workflow: `backlog → open → ready → in_progress →
-review → done`. Two things are mandatory in that workflow — a written brief
-before implementation starts, and a review before a task is merged.
+BriefBoard keeps tasks in `doc/backlog.md` and their briefs in `doc/brief/`.
+Open a card to see what the worker was asked to do, inspect its run and decide
+whether to request another pass. A typical task follows
+`backlog → open → ready → in_progress → review → done`. You choose when to merge.
 
-The point is to give agentic work the structure a plain chat conversation
-lacks. Instead of decisions living only in a scrollback buffer, every task is a
-section in a plain-markdown file (`doc/backlog.md`), every unit of work has a
-brief that defines its scope and acceptance criteria (`doc/brief/`), and a human
-can watch all of it move across a live board in real time. For the short version
-and the project rationale, see the [README](../../README.md).
+Examples using `briefboard` assume the command is on PATH. With npm, use
+`npx briefboard` instead. For example, run `npx briefboard status` in the project root.
 
 ## 2. Requirements
 
-- **Node.js >= 21.** This is enforced by `engines.node` in `package.json`. The
-  reason is empirical (see task T-0041): `node --test` only starts expanding the
-  `tests/**/*.test.js` glob from `npm test` beginning with Node 21.0.0. On Node
-  18.x and across the whole 20.x line — up to the latest 20.20.2 release — the
-  same pattern matches no files, so the test suite silently runs nothing.
-- **Zero runtime dependencies.** There is no `npm install` step and no
-  third-party libraries at runtime. The server, the CLI, and the UI use only
-  Node's standard library and vanilla JavaScript.
-- **One exception, and it is opt-in: `node tools/screenshot.mjs` needs an
-  installed Chrome or Edge** (§7). It is the only part of the product that
-  requires anything beyond Node, and the browser is still not a dependency — the
-  script calls the one already on the machine and refuses clearly when there is
-  none. The board, the CLI and the sessions do not need it.
+- **Node.js >= 21** with npm. Prefer Node 22 or 24. The runtime has no third-party dependencies.
+- **Git** with a first commit for isolated work. Commit board files before starting workers.
+- **A browser** for the board. The optional screenshot tool requires Chrome or Edge.
+- **Your chosen CLI** for managed runs. You can also use the board on its own.
 
 ### What it has been run on
 
-Nothing in briefboard is tied to one agent or one operating system: it spawns the
-command you configured, and all its state is plain markdown on disk (the atomic
-write — a `.tmp` file, then a rename — behaves the same on POSIX and on NTFS).
-That is the design. What has actually been exercised is narrower, and the two are
-worth telling apart before you adopt it:
+The original command examples were exercised with Claude Code 2.1.232 on Windows 11. In that original live-agent trial no second one has been tried. Other CLIs meeting the four execution requirements should work. A detected executable or a synthetic test cannot confirm authentication or a live provider run.
 
-- **The agent: Claude Code.** Every ready-to-copy command in this guide was run
-  on Claude Code 2.1.232. The board's whole interface to an agent is the four
-  requirements in §10, so any CLI that meets them should work — but no second one
-  has been tried here, and that is a design property rather than a tested promise.
-- **The platform: Windows 11**, where every measurement in this guide was taken.
-  Linux is checked by the tests: the whole suite runs green in a Debian container
-  (`node:22-bookworm`), and two tests skip themselves there, each saying why —
-  what they check exists only on Windows. The cleanup of processes left behind by
-  a board that died was run in that container too, and that run found a real hole
-  Windows did not have. What Linux has not had is the measuring: every number in
-  this guide is a Windows number. **macOS has never been run** — its `ps` prints a
-  process's start time in its own way and its pid range differs — so it is not
-  supported until someone does; the section "What it means for security" (§10)
-  says which half of the code that leaves untested.
-
-Neither limit is enforced anywhere: nothing checks which agent or which operating
-system you are on, and nothing refuses to start. They are statements about what
-has been verified, not about what is blocked.
+Linux validation runs the whole suite in a Debian container. Platform-specific tests can skip. The suite on macOS has never been run by this project. That platform is not supported. These are coverage limits. In custom command mode nothing checks which agent you ultimately launch.
 
 ## 3. Installation
 
@@ -90,6 +50,8 @@ itself.
 
 ### (a) `npx briefboard init`
 
+**Before staging anything**, add `.briefboard/` to the root `.gitignore`. Init leaves Git exclusions to you. After init, run `git check-ignore .briefboard/installed.json` and expect the path back. Check `git ls-files .briefboard/` too. Ignore rules cannot protect files already tracked. Resolve any listed entries before sharing and stage only reviewed files.
+
 The package is published to npm as `briefboard`, so this is the standard way to
 add it to a project:
 
@@ -97,18 +59,10 @@ add it to a project:
 npx briefboard init
 ```
 
-The `init` command copies the board's runtime files — `server/`, `tools/`,
-`ui/`, `agents/`, `AGENTS.md`, `CLAUDE.md` — from the package into the current
-directory, and scaffolds an empty `doc/backlog.md` plus an empty `doc/brief/`
-directory for that project.
-
-**Nothing at the destination is ever overwritten, and that decision is made file
-by file.** A project of your own very likely has a `tools/` or an `agents/`
-directory already — those are ordinary names in any repository — and briefboard
-fills such a directory in instead of stepping around it: every file it ships that
-you do not have is copied, and every file you do have is left exactly as it is.
-So a rerun is idempotent, and so is the first run into a project that was there
-before briefboard.
+Init adds missing files and a marked block in `AGENTS.md` and `CLAUDE.md`.
+Review any files listed as kept. An existing file with the same name may serve
+a different purpose. Check the diff before committing, especially in projects
+that already have a `tools/` or `agents/` folder.
 
 Here is a real run in a project that had its own `tools/build.mjs`, its own
 `agents/WORKER.md`, and its own `CLAUDE.md` and `AGENTS.md`:
@@ -131,6 +85,15 @@ them - this project runs on yours:
   agents/WORKER.md
 Nothing was overwritten. To take briefboard's version of one, move yours aside and
 run "briefboard init" again; "briefboard update" shows how the two differ.
+
+Done. Next steps:
+  npx briefboard serve          # run without a global install, then open the printed URL
+  npx briefboard agents         # check optional coding tools without starting them
+  briefboard serve              # alternative with the CLI installed on PATH
+  node server/server.js         # the same board, started directly
+  node tools/task.mjs add --type feature --priority Major --title "..."
+  node tools/task.mjs list
+  briefboard update             # later: bring this copy up to a newer package
 ```
 
 Line by line: `created: <entry>` means everything briefboard ships under that name
@@ -203,6 +166,17 @@ cd briefboard
 That is all — there is nothing to install. The code is identical to what `init`
 would copy, and you run everything from inside the cloned repository. This is
 the recommended path for contributors and local development.
+
+One difference is worth knowing before you meet it: `briefboard` is the
+published package's name, and a clone does not put that name on your PATH.
+Wherever this guide writes `briefboard <command>`, a clone spells it
+`node bin/briefboard-init.mjs <command>` — `briefboard status --all-projects`
+is `node bin/briefboard-init.mjs status --all-projects`. The board itself has a
+second spelling for the same reason, and section 4 gives both: what
+`briefboard serve` starts, `node server/server.js` starts directly. It holds
+the other way round in an installed project, which has the name on the PATH and
+no `bin/` directory at all — `init` copies `server/`, `tools/`, `ui/` and
+`agents/`, and not that one.
 
 ### (c) Updating an installed project — `briefboard update`
 
@@ -287,7 +261,7 @@ directory needed.
 they installed — the package version plus a content hash per file. That manifest
 is the only way to tell "this file is old" from "you changed this file", which is
 exactly the difference between a safe update and a destructive one. The directory
-is already in `.gitignore` (it also holds session logs and the backups).
+belongs in your root `.gitignore` (it also holds session logs and the backups).
 
 Projects installed before 0.2.0 do not have one. That is not an error and not
 something to fix by hand: `update` names the cause above the file list and marks
@@ -343,8 +317,12 @@ node server/server.js     # the same board, started directly
 By default the board is served at `http://127.0.0.1:4571`. Open that URL in a
 browser and you will see the kanban board.
 
-- **`briefboard serve`** — start the board for the current directory (no
-  `AGENTBOARD_ROOT` to remember). It runs that project's own `server/server.js`
+- **`briefboard serve`** — start the board for the project `AGENTBOARD_ROOT`
+  names, or for the current directory when that variable is not set. The first
+  line the command prints names the project it resolved, so you never have to
+  guess which of the two it took — worth knowing inside an agent session, where
+  that variable is set for you and points at the shared checkout rather than at
+  the worktree you are standing in. It runs that project's own `server/server.js`
   when that file is briefboard's — the manifest lists it, or it is byte-identical
   to the package. A readable manifest that does not list it is briefboard saying
   it did not put the file there: the installed package's copy starts instead, and
@@ -380,8 +358,12 @@ browser and you will see the kanban board.
   `briefing`, `review` and `remove-worktree` — is reachable
   only from the local machine. This is deliberate: there is no authentication.
 - **Public bind is opt-in.** To expose the board on the network, set the host
-  explicitly via `HOST` or `AGENTBOARD_HOST` (for example
-  `HOST=0.0.0.0 node server/server.js`). When the bind host is not loopback the
+  explicitly via `AGENTBOARD_HOST` (for example
+  `AGENTBOARD_HOST=0.0.0.0 node server/server.js`). A bare `HOST` does not do
+  it, and is not read at all: shells such as tcsh and csh set that name by
+  themselves, and so do CI images, so it must not be able to move a board off
+  loopback. A board that finds it set stays where it was and says so on the way
+  up, naming `AGENTBOARD_HOST`. When the bind host is not loopback the
   server prints a `WARNING` that the board and the writing endpoint are exposed
   with no authentication. See [SECURITY.md](../../SECURITY.md) for the full
   network model. On Windows a wildcard bind does not own `localhost`: another
@@ -409,9 +391,14 @@ browser and you will see the kanban board.
   `proxy_set_header Host $host` does not. Example:
   `BRIEFBOARD_ALLOWED_HOSTS=board.example.com`. A declared name is accepted on
   any port; anything undeclared still gets the `403`, which names this variable.
+- **`BRIEFBOARD_STORAGE_ROOTS`** — a JSON array of deliberately authorized local
+  folders for the [Storage inventory](#storage-inventory). With no configured
+  folders, opening Storage measures capacity without enumerating directories.
 - **`AGENTBOARD_ROOT`** — point the server (and the CLI) at another project's
   `doc/` so you can run one installation for many projects. Example:
-  `AGENTBOARD_ROOT=/path/to/project node server/server.js`.
+  `AGENTBOARD_ROOT=/path/to/project node server/server.js`. `briefboard serve`
+  reads it too and prefers it to the current directory; `briefboard status` and
+  `briefboard stop` do not — they answer about the directory you are standing in.
 - **`MAX_SSE_CLIENTS`** — cap on concurrent live-update (SSE) connections. The
   default is `50`.
 - **`BRIEFBOARD_WATCHDOG_MS`** — how often the watchdog may ask git what the
@@ -426,6 +413,142 @@ browser and you will see the kanban board.
   of budget answers `503` with `Retry-After` ("busy, retry"), not `500`. Raise
   it only if you run an unusual number of agents writing at once. It applies to
   `tools/task.mjs` as well, so set it for both if you change it.
+- **`BRIEFBOARD_MODEL_URL`** — the base URL of an OpenAI-compatible chat API for
+  the board to ask, the one ending in `/v1`. Example:
+  `BRIEFBOARD_MODEL_URL=http://127.0.0.1:11434/v1` for a local Ollama; llama.cpp,
+  vLLM and the hosted APIs speak the same protocol. **Unset means the feature does
+  not exist** — not disabled, absent: no request is made, no probe runs in the
+  background, and the start-up banner says nothing about a model. There is no
+  default URL anywhere in the code, so a board that configures nothing cannot
+  reach out even by accident.
+
+  This is briefboard's *second* way to reach a model, and the two are not
+  interchangeable. An agent session (["Agent sessions"](#10-agent-sessions-opt-in)
+  below) spawns a process, gives it a worktree and captures a log, because an
+  execution agent needs a workspace and tools. This is an HTTP call: text in,
+  text out, no workspace, no tools, no filesystem — which is why it can be asked
+  to read something and never to do anything. As of this release it is transport
+  only: nothing on the board calls it yet.
+- **`BRIEFBOARD_MODEL_NAME`** — the model to ask, spelled as the server names it:
+  `qwen3-coder:30b`, `qwen2.5-coder:7b`. Setting one of these two variables and
+  not the other leaves the feature **off** and says so on stderr when the board
+  starts. That is deliberate: someone who sets a URL and no model name meant to
+  set both, and a board that looked configured until the first call would hide
+  the mistake for as long as nobody used it.
+- **`BRIEFBOARD_MODEL_TIMEOUT_MS`** — how long one call may take, end to end:
+  connecting, the headers, and the whole answer. The default is `60000`.
+  Measured against a local Ollama (0.32.14, `qwen3-coder:30b`) on the machine
+  this was written on: the first call, which loads the model from disk, took
+  ~28 s; every later call 2-4 s. Empty, or anything that is not a positive
+  number, falls back to the default rather than turning the bound off — the same
+  rule as `BRIEFBOARD_SESSION_MAX`.
+
+  The bound belongs to the board, not to whatever asks it. A model server spends
+  exactly as long as its client is willing to wait, so nothing here waits
+  indefinitely, and a call that runs out of budget comes back as **unavailable**
+  rather than holding whatever asked for it.
+
+Nothing a model server does can break the board. A refused connection, a hang, a
+`500`, an HTML error page from a proxy in front of it, or well-formed JSON of a
+shape nobody expected: every one of them comes back as unavailable and the board
+carries on. A malformed answer is treated as an unavailability rather than as a
+partial result — half of a wrong answer still looks like an answer, and the
+health check reports three states, not two, so **not configured** is never shown
+as a broken model server.
+
+### Running the board unattended
+
+Everything above holds the terminal it runs in, and an agent session does not
+outlive the board that started it. When the board has to stay up without a person
+watching a console — an external orchestrator that posts to it, a machine that
+starts one at login — start it detached:
+
+```bash
+briefboard serve --detach        # start it, and get the prompt back
+briefboard status                # which boards are running for this directory
+briefboard status --all-projects # ...and which are running anywhere on this machine
+briefboard stop                  # ask one of them to stop
+briefboard stop --pid 12345      # ...when more than one is running
+briefboard stop --pid 12345 --all-projects   # ...when its project is gone
+```
+
+- **`briefboard serve --detach`** starts the same board `serve` does, in a process
+  that survives this terminal, and prints its pid and URL **only once the board
+  has answered on its port** — a pid on its own is not evidence that anything is
+  serving. A board that never comes up is reported with the reason it gave, exits
+  non-zero, and leaves nothing running. The board's own output goes to a file of
+  its own in briefboard's directory — `~/.briefboard/logs/serve-<time>-<pid>.log`,
+  where the pid is the one that STARTED the board rather than the board's own (the
+  file has to be opened before the child exists), or under `$BRIEFBOARD_HOME` when
+  that is set — and the command prints the exact path it wrote; that file is
+  where a start-up problem is written down in full.
+  One file per launch, so two boards never write into one. The board does not run
+  inside the project either, and that is the point rather than tidiness: on
+  Windows a live process pins its own working directory, so a board that stood in
+  the project it serves made `rm -rf` on that project fail **half way** through —
+  `rm` stops at the first thing it may not delete, and what was left was an
+  empty-looking directory that still read as a project. A detached board stands in
+  briefboard's own directory instead, so removing the project it serves — or the
+  worktree it was started in — now completes while the board runs on.
+- **`briefboard status`** lists the boards running for the current directory: pid,
+  address, version and when each was started. It is the same function
+  `node tools/task.mjs board` prints, so the two cannot drift apart. Liveness is
+  judged on the pid and never on the presence of the trace file — a board killed
+  hard cannot remove its own — and an entry whose process is gone is cleaned up
+  instead of being reported.
+- **`briefboard status --all-projects`** lists every board on the machine instead,
+  each named with the project it serves. This is the reading that survives the
+  project: a board whose directory has been removed is here, marked as such, with
+  the command that stops it. Two boards it cannot show you, and it says so rather
+  than leaving an empty answer to be read as "nothing is running": one started by
+  a briefboard older than 0.2.0, which wrote no entry at all, and one started
+  before the registry moved out of the project, which filed under that project —
+  `briefboard status` inside that project finds either.
+- **A detached board outlives its project, and its entry now outlives it too.**
+  That is deliberate: detaching exists so the board survives the terminal, and it
+  survives a deleted directory for the same reason. What used to go missing was
+  the way back to it — the registry lived inside the project, so removing the
+  project removed the only record that the board existed. It is briefboard's own
+  directory now (`~/.briefboard/boards/<pid>.json`, or `$BRIEFBOARD_HOME/boards`),
+  and each entry carries the project it serves rather than the project carrying
+  the entry. Nothing about a detached board depends on its project still being
+  there.
+- **`briefboard stop`** asks the board to stop through `POST /api/shutdown`, the
+  same endpoint the board's own exit button uses and one that only accepts
+  loopback callers. It waits until the process is actually gone before it says
+  so. **It never kills anything**: a board that does not answer is refused with a
+  non-zero exit and left exactly as it was. That refusal is measured, not
+  cautious — on Windows a board killed with `taskkill /f` left its session's
+  launcher dead and the **worker alive**, still appending five seconds later, so
+  a `stop` that escalated would report success while orphaning an agent.
+- **A detached board holds its agent sessions until it is stopped.** That is the
+  point of the mode and the price of it. Because nobody is watching that
+  terminal, `stop` names what it is about to end and what it ended: how many
+  sessions, and which tasks they were on. It does not refuse because a worker is
+  running — `Ctrl+C` does not either, and a board that cannot be stopped while
+  work is under it is worse than no detach mode at all.
+- **Two boards for one project** make `stop` refuse rather than guess. It names
+  both and stops neither; `--pid` picks one, and `status` is where the pids are.
+  One entry per pid is what makes two boards on one project possible at all: a
+  single file per project would let the second to start erase the first from the
+  record, and then delete the file for both.
+- **`briefboard stop --pid N --all-projects`** stops a board that does not serve
+  this directory — the case that matters is a board whose project has been
+  removed, which no directory can reach any more. It says where to look and never
+  what to stop: without `--pid` it is refused as a usage error, so it can never be
+  read as "stop all of them". Without the flag, a pid belonging to another project
+  is refused too — the refusal names that project and prints the command that
+  would reach it, rather than acting on what may be a mistyped number.
+
+The exit codes are the ones `start` and its siblings use — one table, so a script
+reads `$?` the same way everywhere: `2` no board, `3` the board could not be
+reached (nothing was stopped, nothing was killed), `4` more than one board, `13`
+a detached board that never answered, `14` a board that accepted the request to
+stop and was still running afterwards.
+
+**The platforms claimed for this are Windows and Linux** — the two this project
+measures, the maintainer's machine and CI. macOS is not claimed here for the same
+reason it is not claimed in §2: the crash-path sweep has never been run on it.
 
 ## 5. Roles & AGENTS.md
 
@@ -592,8 +715,9 @@ Step by step:
 All task changes go through `node tools/task.mjs`. It guarantees the file
 format, sequential IDs, and atomic writes. The subcommands documented below are
 `add`, `status`, `priority`, `depends`, `labels`, `brief`, `link`, `note`, `show`, `list`,
-`runnable`, `summary`, `start`, `review-start`, `rework`, `resume`, `archive`,
-`board`, `sessions` and `validate`; `profile` is one too, and lives with the feature it
+`runnable`, `summary`, `start`, `review-start`, `rework`, `resume`,
+`acceptance-review`, `review-record`, `decision-record`, `archive`,
+`board`, `sessions`, `release-session`, `insights` and `validate`; `profile` is one too, and lives with the feature it
 belongs to — [The run profile](#the-run-profile-which-mode-an-agent-runs-in).
 For the list as the tool itself knows it, run `node tools/task.mjs` with no
 arguments: it prints every subcommand it has.
@@ -620,6 +744,10 @@ give each of their refusal classes a code of its own, so a script can tell "that
 task is blocked" from "no board is running" without reading the message. They
 share one table, not two. `1` still means there what it means everywhere else —
 the call itself was wrong.
+[`acceptance-review`](#acceptance-review--read-a-worker-report-against-the-acceptance-criteria)
+exits above `1` as well, and takes two codes out of that same table rather than
+minting its own: `5` when nothing is configured and `11` when the thing it asked
+did not answer.
 
 ### `add` — create a new task
 
@@ -1005,6 +1133,38 @@ The field names are the ones the product already uses:
 has called them since dependencies existed. `--json` composes with `--label`,
 `--status` and `--all`, and the order is the backlog's own, unchanged.
 
+Two more fields appear **only when they have something to say**, and both are
+computed rather than read straight off the card:
+
+```json
+{
+  "id": "T-0021",
+  "round": 3,
+  "cost": { "sessions": 4, "spentMs": 7380000, "spent": "2h 3m" }
+}
+```
+
+- **`round`** — which round of work the task is on, present only past the first.
+  It is one more than the `- reworked:` count on the card, which whoever moves the
+  task out of `review` writes down. A card carrying no such record falls back to
+  the older approximation: one more than the `### Review verdict` sections the
+  description already carries, except on a closed task, where the last verdict is
+  the one that accepted it and ended a round rather than beginning one. So a task
+  nobody sent back has no `round` at all, and a task accepted on its first review
+  has none either. Read it as a question about the **brief**: a card on its third
+  round is rarely a worker problem.
+- **`cost`** — what the agents on it have spent, **totalled over every session**,
+  from the start and end times the board already records. `spentMs` is the
+  number; `spent` is the same figure for a human. `running: true` says a session
+  is still going and the total is still growing; `dropped` says how many of the
+  task's runs the session registry has already evicted, so an understated number
+  never passes for an exact one. A task no session ever ran on has no `cost` —
+  never a zero, because "nobody has run an agent on this" is a different
+  statement from "this was free". For one run at a time rather than the sum, see
+  [`sessions`](#sessions--who-the-board-has-working-right-now).
+
+Neither is stored anywhere, so neither can drift from the record it is read from.
+
 The description is deliberately **not** in it. This is a listing, and
 descriptions are most of a backlog's bulk — the same reason `archive` exists.
 Read one task with `show`.
@@ -1068,6 +1228,7 @@ node tools/task.mjs summary --label phase-4 --json
   "cancelled": 0,
   "blocked": 0,
   "runnable": ["T-0021"],
+  "reworked": ["T-0018"],
   "complete": false
 }
 ```
@@ -1083,6 +1244,22 @@ node tools/task.mjs summary --label phase-4 --json
   good; counting that as blocked would report finished work as waiting.
 - **`runnable`** is the ids [`runnable`](#runnable--what-can-be-started-right-now)
   would print, in the backlog's own order.
+- **`reworked`** is the ids that went back **after a review** — `round > 1`,
+  cross-cutting in the same way `blocked` is. There is deliberately **no
+  threshold**: "went back at least once" is definitional, where a number like
+  three would be a judgement about how much rework is too much. Closed tasks are
+  included, unlike in `blocked` — a card that took three rounds took them whether
+  or not it has since been accepted, and that history is most of what the number
+  is for. A card accepted on its first review is **not** here: its single verdict
+  ended a round rather than beginning one.
+
+  Read this one as an instrument for judging **briefs**. A card on its third
+  round is rarely a worker problem — far more often the brief asserted a
+  mechanism the code did not have, or asked for a check nobody could build
+  honestly. Three rounds means look at the card, not at the worker. And read it
+  as "worth a look" rather than as a count to act on: a reviewer who appends a
+  correction under a second `### Review verdict` heading raises the number
+  without the card ever going back, and nothing recorded tells the two apart.
 - **`scope`** echoes the query, so a stored answer says what it was an answer
   to — and says it precisely enough that two different queries cannot store the
   same document. `labels` is one array per `--label` occurrence: the names
@@ -1195,7 +1372,15 @@ tell you different things:
 
 `2` through `5` happen **before** anything is posted; `6`, `7` and `8` are the
 board's own refusals. Nothing is written in any of them, and the task is exactly
-where it was. `9` and `10` are the two where the board accepted the action and
+where it was.
+
+Those three are read from the `reason` field the board sends beside its message,
+never from the message itself. That matters most for `7` and `8`, which are the
+**same HTTP status from the same endpoint** — `start` refuses a task that is not
+`ready` and a task whose prerequisites are open with one 409 each — so until the
+field existed the only thing separating them was the server's English, and
+rewording one sentence changed this command's exit code with nothing to catch it.
+If you write your own client, read `reason`; the message is for a person. `9` and `10` are the two where the board accepted the action and
 only the agent is missing, and after `start` they leave the card in different
 places: at `9` a session for that task is already running, so it stays
 `in_progress`; at `10` no session was registered at all and the board puts the
@@ -1323,9 +1508,10 @@ in `ready`, and the printed line names that status.
 }
 ```
 
-`round` is the round being started, derived by the board from the verdicts the
-description already carries — the second round of a card reviewed once. It is
-stored nowhere.
+`round` is the round being started — the second round of a card reviewed once. The
+board writes that count onto the card as it makes the transition (`- reworked:`)
+and answers with it plus one; deriving it from the verdicts the description
+already carries is only the fallback, for a card that carries no such record.
 
 ### `resume` — put a worker back on a card already `in_progress`
 
@@ -1362,6 +1548,216 @@ T-0007 still in_progress, worker session started (board pid 24192 at http://127.
 `--json` prints the same document as `start`'s, with `status` reading
 `in_progress` and no `round` in it: a resume is not a round of review.
 
+### `acceptance-review` — read a worker report against the acceptance criteria
+
+```bash
+node tools/task.mjs acceptance-review T-0007
+node tools/task.mjs acceptance-review T-0007 --brief T-0007-02 --json
+```
+
+The one command in briefboard that asks a model anything. It takes the acceptance
+criteria out of the task's brief and the `### Worker report` out of the card, hands
+both to the model configured in `BRIEFBOARD_MODEL_URL` / `BRIEFBOARD_MODEL_NAME`,
+and prints **one row per criterion**:
+
+```
+AI-INFERRED / UNVERIFIED — acceptance-review
+card T-0007 · criteria from T-0007-01 · qwen3-coder:30b via http://127.0.0.1:11434/v1 · 5308ms
+
+This says which criteria some text in the worker report ADDRESSES. It does not say
+whether anything was done, done correctly, or satisfied — a report is unlabelled prose
+in which a claim and a measurement look alike. "NO TEXT FOUND" means nobody wrote about
+it here; it does NOT mean it was not done. "REPORT SAYS NOT DONE" means the report itself
+says so about that criterion — it is a reading of the report, not a verdict on the work,
+and it has not been checked against anything either.
+
+Nothing here may change a verdict, close or reopen a card, declare a criterion met or
+unmet, become evidence, or trigger execution. It is a reading, and it is unverified.
+
+ 1  addressed                         Every refusal leaves `doc/backlog.md` byte-identical.
+      > The not-configured test is an ordering proof: the board's own drag DOES move the card
+ 2  NO TEXT FOUND                     The guide carries the exit-code table.
+ 3  QUOTE NOT IN REPORT               `--json` prints one parseable document on stdout and nothing else.
+      ! the quote offered for this does NOT occur in the report, so the
+        coverage claim is refused rather than shown. What was offered:
+        `--json` prints one parseable document on stdout and nothing else.
+ 4  addressed — REPORT SAYS NOT DONE  A test covers the setup-timeout path end to end.
+      > One acceptance criterion is not met as written, deliberately: there is no end-to-end test for setup-timeout
+
+4 criteria · 1 addressed with text found in the report · 1 addressed by text saying it was NOT done · 2 with no verified text (1 no text found, 1 quote not in the report, 0 no such paragraph, 0 no quote, 0 no row)
+AI-INFERRED / UNVERIFIED — a reading of what the report SAYS, not of what was done.
+```
+
+Each criterion gets a row. Check the quoted passage against the report.
+The command checks that text exists, ignoring wrapping and Markdown.
+A paraphrase or invented passage fails this check. In JSON, `refusedQuote`
+holds the rejected text and `quote` holds only a verified passage.
+
+- **addressed** means the model found a relevant passage. Verify its claim yourself.
+- **addressed — REPORT SAYS NOT DONE** means the report acknowledges a gap.
+- **NO TEXT FOUND** means the model could not locate a passage. Inspect the work
+  directly before deciding whether anything is missing. A missing or malformed
+  model response for a criterion also needs a manual check.
+
+The command prints the result without adding it to the card. It writes one
+audit line per call in `.briefboard/model-calls.jsonl`, containing the provider,
+model, operation, task and brief identifiers, status and duration. Protect this
+file even though it omits the model response.
+
+**Exit codes.** `0` when a reading was printed, `1` for the wrong call or a card
+this cannot read (no brief, no criteria, no worker report, two briefs and no
+`--brief` to choose between them), and two of the shared table's codes with their
+usual meanings: `5` `not-configured` when no model is set up, `11` when the model
+server did not answer or answered something the command cannot read. With nothing
+configured it makes no request at all, writes no audit line, and leaves the project
+exactly as it found it.
+
+Model answers can vary across runs. Use them to guide your review.
+Base acceptance on the diff and the evidence you checked.
+
+### `review-record` — the per-criterion review record of a card
+
+```bash
+node tools/task.mjs review-record T-0007
+node tools/task.mjs review-record T-0007 --criterion 3 --verdict insufficient-evidence \
+  --reasoning "The report claims the suite is green and names no run." \
+  --evidence report:T-0007
+node tools/task.mjs review-record T-0007 --criterion 1 --verdict satisfied \
+  --reasoning "The session exited 0 and the diff is what the brief asks for." \
+  --evidence session:s-42 --evidence artifact:server/parser.js@8e15072 --new
+```
+
+A status says a card was accepted. It cannot say **which** acceptance criterion was
+satisfied, which was not, which had insufficient evidence, and what any of that
+rested on. This command writes and reads the part of the card that can. The format
+it stores — a `### Review record N` section of the description, one JSON block per
+row — is in `agents/PROTOCOL.md`.
+
+**Reading it is the whole point of the absence.** With no write flags the command
+prints what the record says and, just as loudly, what it does not:
+
+```
+T-0007: 1 review record, 2 rows
+  T-0007-01: 3 criteria — 2 reviewed, 0 stale, 1 not reviewed, 1 reviewed with NO evidence
+    1. satisfied (session OBSERVED, artifact OBSERVED) — record 1
+    2. insufficient-evidence (NO EVIDENCE) — record 1
+    3. not reviewed
+```
+
+A card with no record at all says `T-0007 has NO review record` and lists every
+criterion as not reviewed, so the three cases — no record, some criteria unreviewed,
+all of them reviewed — never look alike. `--json` prints the same as one document.
+Both read the archive as well as the backlog: "what was this accepted on?" is a
+question asked after the fact. Nothing here exits non-zero for a gap — `done` is
+not gated on a complete record, and making the absence visible is the job.
+
+**Three verdicts, and the third is why this exists.** `satisfied`,
+`not-satisfied`, `insufficient-evidence`. The last one is the state a reviewer
+reaches often and could not write down: it was either absorbed into a paragraph or
+not said.
+
+**Evidence is a typed reference to something briefboard already holds.** Repeat
+`--evidence <type>:<ref>` for as many as apply; `artifact` takes the commit it is
+read at, as `artifact:<path>@<commit>`. The **epistemic class comes with the type**
+and there is nowhere to write one:
+
+| `--evidence` | points at | class |
+| --- | --- | --- |
+| `report:T-0007` | a `### Worker report` section on the card | REPORTED |
+| `session:s-42` | a session record — its id, its exit code, its log | OBSERVED |
+| `git:task/T-0007-slug@merged` | a branch, a merge, a worktree state | OBSERVED |
+| `artifact:server/parser.js@8e15072` | a path, with the commit it is read at | OBSERVED |
+| `user:asked-on-2026-08-26` | a statement by a person | REPORTED |
+| `ai:acceptance-review@2026-08-26 14:37:49` | a model reading, with its audit record | AI_INFERRED |
+
+That is the difference between "the worker says the tests pass" and "a session
+exited 0", and it is fixed in the code rather than chosen per row, so nobody can
+promote the first into the second by typing a different word.
+
+**A row with no evidence is allowed, and is recorded as one.** `--evidence` is
+optional on purpose. Refusing an unevidenced verdict would only push it back into
+prose; recording it makes it countable, which is what the `reviewed with NO
+evidence` line is.
+
+**A criterion is addressed by its brief and its number, and checked by a hash of
+its text.** Edit a brief after a row was written against it and that row reads as
+stale — `1. STALE — 2 row(s) exist, and the criterion's text changed after they
+were written` — with no verdict shown, because the verdict judged text that no
+longer stands. Re-wrapping a criterion's lines is not a change; rewording it is.
+
+**Rounds.** Rows go into the last `### Review record N` by default; `--new` opens
+the next one, which is what a second review round after rework wants. The number is
+never inferred from the card's history — nothing about a rework silently moves a
+row into a record the reviewer did not mean.
+
+**Nothing model-driven writes here.** This command is the only writer there is:
+no endpoint, no board action and no model reaches it. An `ai:` reference points at
+an audit line in `.briefboard/model-calls.jsonl`; it records that a call happened,
+never what it concluded, and it is never a verdict on its own.
+
+**Exit codes.** `0` for a read, and for a row written. `1` for the wrong call — an
+unknown evidence type, a verdict outside the three, a criterion number the brief
+does not have, an `artifact` with no commit, a card with no brief, or two briefs
+with no `--brief` to choose between them. Nothing is written by a call that was
+refused.
+
+### `decision-record` — the durable human decision, and its actor
+
+```bash
+node tools/task.mjs decision-record
+node tools/task.mjs decision-record --subject task:T-0007
+node tools/task.mjs decision-record --subject item:acme:incident-9 --json
+node tools/task.mjs decision-record --subject task:T-0007 --actor "Example Reviewer" --type approve \
+  --reason "read the diff myself" --context "doc/brief/T-0007-01-thing.md"
+```
+
+A status says a card moved. A review record says a criterion was found satisfied,
+on what evidence, and when. Neither says **who decided**: "a person looked at
+this and approved it" had no durable representation at all. This command is
+that record — one append-only, explicit human decision, distinct from evidence,
+from a review verdict and from a lifecycle transition (Track B, §B-04).
+
+**The subject names a KIND and an id.** `task:T-0007` or `item:acme:incident-9`
+— split on the first `:` only, because a producer-assigned item id may carry
+colons of its own. A task id is checked against this board's own tasks (open or
+archived) and refused if it names nothing; an item id is opaque here and is not
+checked, the same way the item contract itself leaves it opaque.
+
+**The actor is given, and never inferred.** There is no `os.userInfo()`, no git
+config read, no environment variable taken as identity and no default: a
+decision attributed to a person who did not make it is worse than an
+unattributed one. `--actor` is required to write, and an empty or
+whitespace-only one is refused exactly like a missing one — with no partial
+write, and before every other complaint about the call.
+
+**Three types, and nothing else.** `approve`, `reject`, `note`. `--reason` and
+`--context` are both optional free text; `--context` is one opaque string on
+purpose — a typed reference is what an evidence entry is, and giving a decision
+one would let recording an approval manufacture an observation.
+
+**Append-only, stored beside the backlog.** Every decision lands in
+`doc/decisions.md`, a sibling of `doc/backlog.md` written under the same lock
+`updateBacklog()` uses — never inside the backlog itself, and never rewritten.
+A second decision on the same subject leaves the first exactly as it was; both
+read back in order. Nothing this command does opens `doc/backlog.md` for
+writing, so recording a decision moves no task's status and is not a second
+route by which one could move.
+
+**Reading it is the default.** With no write flags the command lists what is
+recorded, narrowed to one subject with `--subject` alone (no `--actor` or
+`--type`) — any of `--actor`, `--type`, `--reason` or `--context` on the command
+line is what turns the call into a write. `--json` prints `{file, subject,
+decisions, unreadable}`; each decision carries `foreign` (keys a newer
+briefboard wrote that this one does not know) and `raw` (their values,
+still readable) — the same forward-compatibility shape `review-record` uses.
+
+**Nothing model-driven writes here.** Two writers reach this file and both are
+a person deciding: this command at a terminal, and the Attention Inbox's own
+form on the board, which posts the same record through `POST /api/decision` with
+the actor typed into it. No model, no agent session and no automatic rule writes
+a decision, and there is no code path by which one could — `--actor` has no
+fallback here and the board's field has no source but the person at it.
+
 ### `archive` — move the closed tasks out of the backlog
 
 ```bash
@@ -1390,7 +1786,7 @@ What does **not** change:
   than the archive feature goes on reading `doc/backlog.md` alone and its Done
   and Cancelled strips really do look emptied. Restarting it brings them back.
   The warning tells you whether that applies to you: a running board leaves
-  `.briefboard/boards/<pid>.json` (see below), so it is named with its pid, its
+  `~/.briefboard/boards/<pid>.json` (see below), so it is named with its pid, its
   port and the version it was started from. If no such board is alive, the
   warning says so — with the one case it cannot cover, a board started by a
   briefboard older than 0.2.0, which left no trace of itself.
@@ -1419,27 +1815,35 @@ node tools/task.mjs board
 
 ```
 a board is running for this project: pid 24680 on 127.0.0.1:4571, briefboard 0.2.0, started 2026-08-16 16:00:12
-  (.briefboard/boards/24680.json).
+  (/home/me/.briefboard/boards/24680.json).
   (this project is /home/me/project;
-  a board files its trace under the project it serves, so another project's
-  boards are in that project's .briefboard/boards and are never listed here.)
+  a board records the project it serves in its entry, and the entries are kept in
+  briefboard's own /home/me/.briefboard/boards, so another project's boards are never listed here.)
 ```
 
 The question a lost tab leaves you with, and one you cannot answer by guessing:
 the port may come from the scan of 4571–4590, from `PORT`, or from the kernel
-itself with `PORT=auto`. The answer is read from `.briefboard/boards/<pid>.json`
-— the file a board writes while it runs — through the very same code that prints
-the warning after `archive`, so the two can never come to disagree.
+itself with `PORT=auto`. The answer is read from
+`~/.briefboard/boards/<pid>.json` — the file a board writes while it runs —
+through the very same code that prints the warning after `archive`, so the two
+can never come to disagree.
 
 That file is never proof on its own. A board killed hard (`kill -9`, `taskkill
 /f`, a machine that went down) does not get to remove it, so the process is
 checked alive before anything is reported, and the leftovers of a dead board are
 not presented as a running one.
 
-"This project" means the trace directory of `AGENTBOARD_ROOT`: a board files its
-trace under the project it serves, so the boards of your other projects sit in
-their own `.briefboard/boards` and are never listed here. The command says which
-project it answered about, so a wrong `AGENTBOARD_ROOT` shows up as itself.
+"This project" means `AGENTBOARD_ROOT`, and what makes a board this project's is
+the project its own entry names — not where the entry sits. They are all in one
+directory, briefboard's own, so the boards of your other projects are read from
+the same place and are never listed here. The command says which project it
+answered about, so a wrong `AGENTBOARD_ROOT` shows up as itself.
+
+Keeping the entries there rather than under the project is what lets a board be
+found after its project has been removed: a detached board outlives its directory
+by design, and a record that lived inside that directory did not. `briefboard
+status --all-projects` is the reading that sees such a board; see
+[Running the board unattended](#running-the-board-unattended).
 
 One board leaves no trace at all — one started by a briefboard older than 0.2.0 —
 and there is a second witness for it: a session it started that is still running
@@ -1456,12 +1860,19 @@ node tools/task.mjs sessions
 ```
 
 ```
-T-0007  running      worker    2026-08-14 12:31:07  /project/.briefboard/sessions/T-0007-....log
-T-0009  interrupted  briefing  2026-08-13 21:04:55  /project/.briefboard/sessions/T-0009-....log
+T-0007  running      worker    2026-08-14 12:31:07   1h 12m+  /project/.briefboard/sessions/T-0007-....log
+T-0009  interrupted  briefing  2026-08-13 21:04:55      4m 8s  /project/.briefboard/sessions/T-0009-....log
 ```
 
 Prints the agent sessions of the project `AGENTBOARD_ROOT` points at: the task, the
-state, the kind of session, when it started, and the log to read. It reads
+state, the kind of session, when it started, **how long it took**, and the log to
+read. A run that is still going is measured up to now and marked with a trailing
+`+`, so a total that is only a total so far never reads as a final one. This view
+lists runs one per line, so the figure here is **per session**; `show` and
+`list --json` total them onto the task, and the card in the board does the same.
+
+Nothing warns, colours or refuses on a duration: it is a measurement of a machine
+and a task at once, and no threshold bounds both. It reads
 `.briefboard/sessions/registry.json` directly and needs no board of its own — which is
 the point, since the board is usually a separate process (see §10).
 
@@ -1469,6 +1880,52 @@ the point, since the board is usually a separate process (see §10).
 board that started it went down and nothing restarted it — the record is history, not a
 live process, and the state that matters is the task's own. A project where no session
 has ever run prints `no agent sessions` and exits `0`; that is an answer, not a failure.
+
+### `release-session` — a person releases a record that pins a task
+
+```bash
+node tools/task.mjs release-session T-0007
+node tools/task.mjs release-session T-0007 --confirm
+```
+
+A session record names the board that started it by pid, and the operating system
+hands a pid on. If that pid is alive in somebody else's hands and the board's own
+registry entry cannot say whose — a record from before that entry existed, an
+unreadable `BRIEFBOARD_HOME`, a machine whose process table cannot be read — the
+record stays `running` for ever. The task is then refused by every start, `stop`
+finds no session to stop, and `sessions` goes on printing it as work in progress.
+
+Nothing clears such a record by itself, on purpose: a record wrongly called stale
+is how a second agent is sent onto a branch that already has one. **You** are the
+one who can look and see that nothing is running, so this command is where you
+say so.
+
+The first form writes nothing. It prints the task, the board pid the record
+claims, what the board's entry could and could not say and why, and the log to
+read, then exits non-zero — a refusal, so a script never reads it as a release
+that happened. Satisfy yourself that no agent is at work, then repeat it with
+`--confirm`.
+
+It refuses outright when the board can be shown to be alive: that session is
+running, and this is not the tool for it. Nothing is ever deleted — the record
+ends as `interrupted` with the moment it ended, exactly as a record left by a
+board that died, so `sessions` still shows the run that happened.
+
+### `insights` — local observation controls
+
+```bash
+node tools/task.mjs insights status
+node tools/task.mjs insights enable [--project <existing-project-id>]
+node tools/task.mjs insights disable
+node tools/task.mjs insights prune
+```
+
+`status` reports the project's enrollment and local store health. `enable`
+explicitly enrolls the current project and accepts an existing Insights project
+ID when its observations should share that identity. `disable` stops future
+collection for the current directory. `prune` applies retention only to the
+local Insights store. For history import and browser reports, see the
+[Insights guide](insights.en.md).
 
 ### `validate` — structural check
 
@@ -1482,6 +1939,20 @@ values, broken headers, links to briefs that do not exist, and broken
 dependencies — a `depends` entry pointing at a task that does not exist, a task
 depending on itself, and dependency cycles of any length (the message names every
 task on the ring).
+
+Three more rules guard what `task.mjs` maintains for you and a hand edit to
+`doc/backlog.md` can quietly break. Two of them are about entries the parser
+throws away: what it drops it does not record, so the next save — from the CLI
+or from the board — writes the task without them. `- labels:` is checked for an
+empty label left by a stray comma, for a name longer than 32 characters, and for
+more than 8 labels on one task. `- depends:` and `- briefs:` are checked for
+spelling: an entry that does not look like `T-NNNN` (respectively `T-NNNN-NN`)
+is reported in its own words, apart from a reference that simply leads nowhere —
+a typo in an id and a pointer to a card that does not exist must not read as one
+and the same error. The third rule is the dates: a task in `done`/`cancelled`
+must carry the date it was closed, a task in any other status carries the `—`
+placeholder in its place, and `created` and `closed` must both be written in the
+shape the format requires.
 
 Two more look at the brief files themselves rather than at the links to them: a
 brief file in `doc/brief/` that no task links — the message either names the task
@@ -1513,7 +1984,7 @@ Not a task command: it changes nothing and prints one path. It starts a board of
 its own on a free port, photographs the page with an installed Chrome or Edge in
 headless mode, stops the board again, and writes the png to
 `.briefboard/screenshot-<lang>.png` — the same directory the session logs live
-in, which is already gitignored. Nothing else in your repository is touched.
+in. Exclude that directory from Git. Nothing else in your repository is touched.
 
 It exists for the agent sessions (§10). A brief whose acceptance criterion is
 about how something looks — a header that must not wrap, a column that must not
@@ -1713,7 +2184,457 @@ shows your tasks and gives you these controls:
   from a loopback address, so nobody on the network can stop your board even
   under a public bind.
 
+### Four views on the local board
+
+Use the header tabs to switch between `TASKS` for work, `ATTENTION` for decisions and alerts, `STORAGE` for disk usage and `INSIGHTS` for [opt-in local analytics](insights.en.md).
+
+`ATTENTION` is the **Attention Inbox** — the external items programs outside
+briefboard have handed it through `POST /api/item` (the contract is
+`doc/producer-contract.md`). Only one view is on screen at a time, and
+switching changes nothing else: the board keeps its tasks, its filters, its
+counts and its open card, and comes back exactly as you left it, scrolled where
+you left it. Which surface you are on is said three ways at once — the tab is
+filled in, it carries a `▸`, and it tells a screen reader in words — so nobody
+has to be able to tell two colours apart to know where they are.
+
+`TASKS` stays the view briefboard opens on, for everybody, however full the
+inbox is. The one thing the task board learns about the inbox is a signal on the
+`ATTENTION` tab, and it has **three states, not two**:
+
+- a **count**, when the inbox holds items that need a decision and have not had
+  one;
+- **nothing at all** when none do — not a zero, not a dot, nothing. If nobody
+  ever sends you an item, nothing on the task board changes;
+- a **`?`**, with no number on it, when the board could not read the item store.
+
+The third state exists so that the second one means what it says. "Nothing needs
+you" and "I could not find out" are different answers, and a signal that drew
+them the same way would be worth nothing. The mark says which, in the tab's
+tooltip and in its accessible name, in words rather than in a colour, and it
+carries no digit so it cannot be misread as a count. A project with no
+`doc/items.md` at all is not this case — an absent store reads as an empty one
+and shows nothing.
+
+An item in the inbox is **not a task**. It has no status, no column and no
+lifecycle control, and nothing in this view writes `doc/backlog.md`. It is
+something that happened elsewhere that somebody may need to answer.
+
+**How it groups.** Four sections, always in this order: NEEDS DECISION, WORTH
+REVIEWING, INFORMATIONAL, UNCATEGORISED. briefboard derives the group from the
+category a producer declares in its attention envelope — there is one such table
+and it is on the server. A category briefboard does not know reads as
+UNCATEGORISED rather than being filed under a group nobody named, and a section
+with nothing in it is still drawn, with its heading and its zero: an inbox whose
+most urgent section vanishes when it is empty cannot be told from one that
+failed to load. An empty section is drawn *compactly*, though — it keeps its
+line and gives back the rest of the room.
+
+INFORMATIONAL arrives folded, with its count on the fold. It is usually the
+biggest section and the one least likely to need you, and letting the loudest
+group by volume also be the loudest on screen would bury the section this view
+exists for. Nothing is hidden by the fold: the count is visible whether it is
+open or shut, one click opens it, the keyboard reaches it like any other
+disclosure, and it stays open until you reload the page.
+
+**What a card shows,** top to bottom, in the order the questions actually come
+in:
+
+1. **where it came from**, quietly — see below;
+2. **the statement**, as the headline, because it is the thing that happened;
+3. **why it matters**, in the producer's own line;
+4. **what the producer suggests**, if it suggested anything, labelled as a
+   suggestion. A recommendation is not a decision, and the card is the easiest
+   place to blur that;
+5. **a cue** for what the item rests on — see below;
+6. **when it arrived**;
+7. **the recorded decision**, naming it and who made it, or `no decision yet`.
+
+The item id is **not** on the card. It moved to the detail's technical section,
+where it is still there and still copyable; a card is for deciding whether
+something needs you, and an identifier answers no question you have at that
+moment. Nothing was deleted from the data — this is only about what you meet
+first.
+
+**Where it came from.** A producer may send a `source_label` in its attention
+envelope: the name it wants to be read by. When it does, that is what the card
+shows. When it does not, the card shows **the producer string exactly as it
+arrived** — `tidewater-survey-net` stays `tidewater-survey-net`. briefboard does
+not title-case it, does not turn the hyphens into spaces, does not shorten it
+and does not look it up in a table of friendly names — there is no such table
+anywhere in it. Deriving a human name from an identifier would be the board
+inventing meaning nobody gave it, the same failure as inventing a group. What a
+label changes is where the string sits and how loud it is; it never changes what
+the string says.
+
+**The cue.** Three things sit together here and they are deliberately not blended
+into one score, because they are three different kinds of claim:
+
+- **the trust chips** — how many pieces of the item's evidence fall in each
+  class: `Reported`, `Observed`, `Model-inferred`, `Unknown type`. briefboard
+  derives that class from the evidence type when it reads the item. A producer
+  cannot set a class and cannot raise one, and an evidence type this version has
+  never heard of reads as `Unknown type` rather than as anything better. Each
+  chip carries its word as well as its colour, and a screen reader is given the
+  whole sentence — the class, the count, and what the class means;
+- **the qualifiers** — how much the producer said it could not settle, as two
+  counts, `n uncertainty` and `n limitations`, which are never added together
+  into one number;
+- **the confidence** — the producer's own statement about itself, verbatim,
+  whatever form it arrived in. briefboard never converts a producer's self-report
+  into a bar, a percentage, a bucket, a colour scale or an ordering: that would
+  be the board asserting a calibration nobody has.
+
+The confidence sits apart from the trust chips on purpose. A class derived from
+provenance and a producer's opinion of itself are not the same kind of thing,
+and one chip holding both would say that they were.
+
+**What the detail shows.** Opening a card opens the whole item, in a fixed order
+that puts what you need first at the top and everything else behind a
+disclosure below it.
+
+Above the fold: what happened, why this needs your attention, what changed, the
+recommendation with its confidence, and uncertainty and limitations as two
+separate labelled lists that are never collapsed, never merged and never
+summarised away. Then **Your decision** — the action itself, in the reading
+position, not somewhere past the payload.
+
+A producer that sends only a statement gets only a statement: a section it said
+nothing for is not drawn at all, with no heading and no dash you could mistake
+for a value it sent. That is the opposite rule from the one the groups follow,
+and deliberately so — an empty group is a fact about your inbox and has to be
+visible, while an empty section is a fact about one producer's message and is
+best said by silence.
+
+Below it, each behind its own disclosure, closed on arrival: **Evidence**, with
+a trust chip on every entry; **Provenance / trust**, which answers the question
+those chips raise — that briefboard derives each class from the evidence type
+when the item is read, that a producer can neither set nor raise one, and the
+three rules that follow from it (a model's reading is never shown as an
+observation, a report is never shown as independently verified, confidence is
+not authority); **Source**, the label or producer string again with when the
+board received it; **Technical details** — producer, item id, revision, schema
+version, what the producer says it can act on, the producer's own context
+vocabulary, and any field this version does not recognise; and finally **Raw
+payload**, the item exactly as it was stored, always reachable and never the
+first thing you meet.
+
+**The envelope is read once.** The keys briefboard's own reading consumed — the
+reason, what changed, the recommendation, the confidence, the two lists, the
+label, the category and the declared responses — are the ones it draws in the
+sections above, and they are *not* repeated underneath as a key-and-value dump. What the context
+block under Technical details shows is the rest: the producer's own domain
+vocabulary, the keys the reading did not consume. Nothing is destroyed by this,
+and nothing is paraphrased either — if a producer sends only a technical
+sentence, that sentence is what you read, in the section it belongs to.
+briefboard has no basis for rewriting it into something friendlier and does not
+try.
+
+**Two things are kept and not shown by default:** items a producer filed as
+suppressed, and revisions that a later revision superseded. One checkbox reveals
+both, each marked with which population it is from. It sits at the **bottom** of
+the surface, after the groups, because it is a diagnostic: the first thing an
+inbox says to you should not be a question about the records it decided not to
+show you. Nothing is ever removed from `doc/items.md` by this view — only from
+the drawing. If a stored record cannot be read at all, the inbox says so, with a
+count, at the top.
+
+**Deciding, from the board.** Every item offers the same three controls —
+approve, reject, note — whatever the producer declared it can act on. That
+declaration is shown as information: what briefboard can record is briefboard's
+own, and rendering a control does not create the authority to take an action.
+
+Recording one writes exactly the record `node tools/task.mjs decision-record`
+writes: one append-only block in `doc/decisions.md`, through
+`POST /api/decision`. **The actor is typed by you, every time.** The board fills
+that field from nothing — not the environment, not the project name, not git —
+because a decision attributed to somebody who did not make it is worse than an
+unattributed one. Your browser may remember the last name you typed as a
+convenience; it is always visible and always editable, and an empty one is
+refused before any request leaves the page.
+
+An item that already carries a decision shows it, with the whole history beneath,
+and no open form. Deciding again is a second, deliberate control, and its label
+says it adds to the history — because the store is append-only and nothing in it
+is ever replaced. Where two current items from different producers happen to
+carry the same item id, the controls are withheld and the reason is stated: a
+record against that id could attach to either.
+
+**Deciding also settles the count on the `ATTENTION` tab.** An item you have
+answered stays exactly where it was — still in NEEDS DECISION, still counted by
+that section's heading, still showing its decision on the card — but it stops
+being counted as something waiting on a person. So the number on the tab and the
+number beside the heading can differ, and when they do, the difference is the
+items somebody has already answered.
+
+**Where they differ, the heading says both.** `NEEDS DECISION 20 · 3 undecided`
+beside a tab count of 3: how many are in the group, and how many of those still
+need you. Where the two agree it says only the first — an inbox nobody has
+answered yet reads `NEEDS DECISION 20`, with no second figure repeating it. The
+reason is that the evidence which reconciles the two numbers is the cards
+themselves, and on a group of twenty the answered ones are below the fold: a
+difference you can only make sense of while the right cards happen to be in view
+is not one the board should make you work out. Membership is still the heading's
+first number, the item is still in the group the producer's category put it in,
+and nothing is hidden or moved.
+
+All three kinds settle it, `note` included:
+briefboard does not decide that an approval resolves something and a note does
+not, because that would be the board grading decision types, which it has no
+standing to do. A later revision of an item you have already decided on stays
+settled too — a decision is recorded against the item id, and every revision of
+an item shares it.
+
+**What briefboard claims when a decision lands** is that it wrote the record.
+That is all it says, and it is all it can stand behind. It does not tell you a
+producer acted on your decision, does not tell you an agent learned anything
+from it and does not imply any consequence outside itself: what a producer does
+next with `doc/decisions.md` is between you and the producer, and briefboard has
+no way to know. Nothing on this surface summarises, ranks, scores or learns.
+
+### Storage inventory
+
+Open **Storage** directly at the board's loopback address. The board volume
+shows the filesystem's capacity and bytes available to the board account. A
+board with no configured storage roots starts a capacity-only check when the
+local owner first opens Storage or Attention. It does no storage IO during
+ordinary startup or enumerate any folders for this check.
+
+On Windows, that capacity-only check can read the kernel's system volume
+directly when it resolves to the stock Windows directory and the board
+directory is on the same verified volume. Configured inventory and write
+authorization still require their regular filesystem checks.
+
+Set `BRIEFBOARD_STORAGE_ROOTS` in the board owner's startup environment and
+restart the board to measure folders. Give each folder a unique display label.
+On PowerShell, for example:
+
+```powershell
+$env:BRIEFBOARD_STORAGE_ROOTS = '[{"label":"Build projects","path":"C:\\Work\\Projects"},{"label":"Artifacts","path":"D:\\Artifacts"}]'
+briefboard serve
+```
+
+On Linux:
+
+```sh
+BRIEFBOARD_STORAGE_ROOTS='[{"label":"Build projects","path":"/home/me/projects"}]' briefboard serve
+```
+
+The maximum is 12 absolute folders on supported local filesystems. Use ordinary
+canonical paths below a volume root. The whole configuration is refused when a
+label or path is invalid. On Linux, the board checks its mount inventory and
+recognizes ext2/3/4, XFS, Btrfs, F2FS, ZFS, tmpfs and overlay. On Windows, it
+requires the stock `C:\Windows` system layout and a fixed drive reported by
+the Windows drive APIs. When the board and all configured roots use `C:`, a
+read-only scan can use the stock `fsutil` fixed-drive response. If that response
+cannot establish the drive type, the scan uses the regular drive probe within
+the same deadline. An unverified filesystem is shown as unavailable.
+Other platforms currently report no capacity or recursive measurements. UNC,
+network mounts, linked roots, junctions, and child mount crossings are excluded.
+Do not configure and expose Storage through a reverse proxy. The endpoint checks
+the actual peer, a local bind, Host, origin and recognizable forwarding headers.
+A local relay that rewrites or removes these indicators cannot be distinguished
+from another local client. Keep direct loopback access under your control.
+
+Configured scans start in the background and refresh every 15 minutes. **Refresh
+now** starts a single scan, and **Cancel scan** stops admitting further reads.
+One attempt can inspect at most 1,000 directories, 10,000 file entries, and
+15,000 directory entries down to 32 levels. After 12 seconds it stops admitting
+new reads. A filesystem operation already handed to the OS may still need to
+return. The board reports that it is settling, serves the cache, and admits no
+second scan until that operation and any directory handle settle. The cache is
+in memory. The latest attempt and last complete result have separate times, and
+the view marks complete measurements older than 30 minutes as stale.
+
+Logical bytes are observed regular-file lengths. Known hard links are charged
+once to the first path in lexical order among their observed names. Folders
+whose identity was already observed under another root do not add bytes again.
+An incomplete parent scan does not certify full overlap coverage. Unidentifiable
+files are omitted from totals and reported, and links and special entries are
+skipped. The file-block number uses reported ext2/3/4 file blocks where usable.
+It is unknown for Windows and other filesystems, and says nothing about unique
+physical extents or recoverable space. Categories use conventional directory
+names. Files elsewhere are unclassified. Names do not establish task/run
+ownership. Volume sizes and file IDs travel as decimal strings so large values
+survive the API; the view uses rounded binary units for readability.
+
+Scans read metadata and directory entries. They never read file contents or run
+Git or project commands. Path and identity checks detect many concurrent changes
+but do not make the scan an atomic filesystem snapshot or a boundary against an
+actively racing filesystem. Partial results describe the entries actually
+observed. Estimates from inventory carry no cleanup authority.
+
+### Cleanup of managed briefing output
+
+Set `BRIEFBOARD_ORDINARY_SESSION_OUTPUT=briefing` and
+`BRIEFBOARD_MANAGED_DISPOSABLE=1` on a direct loopback board to enroll new
+disposable briefing output. The managed location is below the board owner's
+home registry, `disposable-v1/<project identity>/captures`, outside the project.
+Each run gets an exclusive directory. Its writer records the closed capture
+directly in the private ledger after publishing the successful receipt.
+Existing project logs, unregistered runs, failures and active writers stay
+protected. Enrollment requires the writer's direct report.
+
+Use **Preview cleanup** to see the exact segments, their logical sizes and
+skipped reasons. Physical savings are unknown. **Clean this preview** applies
+only that plan for five minutes and rechecks its current policy and identities.
+Each batch considers at most eight captures with up to five segments each.
+The ledger holds up to 128 enrolled captures and the newest 20 outcomes.
+A capture stays protected if the ledger has no room to enroll it.
+Successful logs start with seven days of retention. Use **Save cleanup policy**
+to set one to 365 days and opt in to the same planner every 15 minutes.
+Automatic cleanup starts disabled.
+
+Cleanup requires cooperative boards that use the same private namespace and
+ledger lock. Keep other processes under the same account from editing this
+area. Linux requires verified owned, private directories on a supported local
+filesystem. Windows requires a fixed NTFS drive and a successful stock
+PowerShell metadata check for owner, access rules and reparse status. A
+verification refusal leaves the files in place. Other platforms use preview
+only.
+
+The board records an intent before moving exactly the eligible segments to
+its private same-volume quarantine. It removes individually verified files
+after checking the moved set. Changed or mixed directories, extra links,
+interrupted moves and unresolved quarantine stay held. The Storage panel
+shows the held run and quarantine name. An operator can inspect them after
+stopping the boards that share that namespace. After restart, a held intent
+keeps the namespace's cleanup paused and the payload available for recovery.
+
+For Class B hints, set `BRIEFBOARD_CLEANUP_PREVIEW_LABELS` to a comma-separated
+list of labels already opted in through `BRIEFBOARD_STORAGE_ROOTS`. The panel
+uses the last complete inventory's build estimate. Project files, worktrees,
+repositories, old logs, worker or reviewer transcripts, and evidence remain
+protected.
+
+When inventory roots are configured, provisioning and cleanup require a fresh
+metadata-only locality and path check for those roots. Preview can show a
+held or pending scope while that check is unavailable. This check follows
+the inventory's ordinary-directory admission without enumerating files.
+
+#### Growth and disk pressure
+
+**Storage growth** compares the latest complete logical inventory with the
+previous measurement and with measurements around 24 hours, 7 days, and 30
+days earlier. The comparison selects the latest sample at or before each
+target and accepts a gap of at most 6 hours for the 24-hour window and 24 hours
+for the longer windows. The comparison shows the actual measurement times.
+Changed root membership, directory identity, or filesystem policy can make
+samples incompatible. The recent chart uses measurements of the current
+compatible scope. The largest increases use actual observed project and
+category deltas. Change in free space uses independent board-volume samples.
+
+The board retains up to 672 recent samples within 7 days and up to 90 daily
+samples within 90 days. Daily buckets use UTC and keep the latest usable
+inventory and volume readings separately. Files are capped at 2 MiB per
+board and can retain fewer rows. Repeated refreshes still update the live
+inventory. History writes are limited to once every 15 minutes. Stored data
+includes logical byte totals, timestamps, and private compatibility keys.
+Project labels, file names, and paths are excluded from the history file.
+
+By default, disk pressure warns below 50 GiB free and is critical below 20
+GiB. Project growth warns if a project's logical inventory increases by at
+least 5 GiB over the measured 24-hour comparison. To adjust these values, set
+the owner's startup environment and restart the board:
+
+```sh
+BRIEFBOARD_STORAGE_ALERTS='{"warningGiB":60,"criticalGiB":25,"growthGiB":8}' briefboard serve
+```
+
+Supply positive integer GiB values up to 1,000,000 and keep the critical
+threshold at or below the warning threshold. Omitted fields use the default
+thresholds. A malformed configuration uses all defaults and shows a warning.
+
+Storage conditions appear on the direct local board and in its Attention
+view. They are read-only and do not write external items or decisions. Each
+ongoing condition appears once. A compatible, fresh capacity reading at or
+above the warning threshold clears pressure even when recursive inventory was
+partial. Project growth can clear only with a complete compatible comparison.
+Missing, incompatible, or more-than-30-minute-old measurements leave any
+known condition visible as unverified or stale.
+
+History is written asynchronously under the owner's BriefBoard home in
+`storage-history/<board-key>.json`, outside configured scan roots. Failed
+writes leave the last sealed file available. Busy, unsupported, corrupt, and
+unavailable stores are reported in Storage. An interrupted writer can leave
+a sibling `.lock` or `.tmp` file. The board will not reclaim such files by
+age. If persistence remains blocked, stop every board writing that history,
+verify writer settlement and the exact file names, and archive the abandoned
+sibling before restarting. Keep the sealed JSON file. A private BriefBoard
+home with trusted access remains the operator's responsibility.
+
+#### Storage settings and heavy worker admission
+
+Open **Storage settings** on the direct local board. Pick **Global defaults**
+or a declared project. A blank field inherits its effective value. Preview
+validates the draft and shows the affected scopes and current measured
+totals. Save persists the selected scope. Reset removes its overrides.
+Configured inventory roots and available execution profiles still come from
+the board owner's startup environment.
+
+The shipped scan still admits 1,000 directories, 10,000 files, 15,000
+entries, 12 seconds, and eight largest results per list. Owners can raise
+these to 3,000 directories, 25,000 files, 40,000 entries, 20 seconds, and
+16 results. Root count and depth stay bounded at 12 and 32. Each scan keeps
+the settings that were effective when it started. A scan that reaches a
+limit reports partial data. Refresh and cancellation keep the single-scan
+rule.
+
+Ordinary briefing capture keeps at most five 20 MiB segments and 100 MiB per
+run by default. Choose a run size that is a whole number of one to five
+segments within those ceilings. Size changes apply to new ordinary captures.
+Protected and failed output stays under the existing capture rules. The
+default successful retention preference is seven days and the scratch grace
+preference is 24 hours. Applying saved cleanup preferences is a separate
+explicit action for **This board project** in the settings pane. The managed
+cleanup ledger still verifies ownership, policy and current identity. A
+scratch preference alone cannot make any scratch file eligible. Windows
+cleanup stays preview-only when its existing native authority check cannot
+establish a protected namespace.
+
+Settings are stored in the owner's BriefBoard home under
+`storage-policy/settings.json`. The location must be outside the project
+and declared scan roots. Windows writes and reads of saved policy require the
+existing fixed NTFS ownership and access checks. Linux requires an admitted
+local filesystem and trusted ancestry. If authority fails, the board shows
+a held or unavailable reason. Preview and defaults remain available when
+there is no admitted saved policy. The board preserves the last verified
+settings it has read. After an interrupted writer, an owner must check
+writer settlement before archiving any abandoned `settings.lock` or
+`settings.stage` sibling. Keep the sealed settings file.
+
+To guard disk-intensive work, enter an explicitly declared worker profile
+under **Heavy worker profiles** and set the thresholds and optional budgets.
+A card using its implicit default profile keeps ordinary dispatch behavior.
+Before creating a worker claim, log or worktree, the board checks free bytes
+on the actual worktree volume or its admitted existing allocation parent.
+The temporary budget is the planned workspace use on that volume and never
+a measurement of a run's actual usage. A project budget can refuse only on
+a fresh, complete and compatible project observation. The worker volume may
+differ from the board volume. External builds and temporary paths on other
+volumes are outside this check. Headroom can change after admission. The
+check does not reserve space or act on an already running task.
+
+When a dispatch is refused, use the current Storage settings observation.
+**Allow one matching attempt** expires after two minutes and is available
+when the relevant volume identity could be verified. Retry the existing
+task action on the same direct local board. The approval applies to that
+task, explicit profile, volume, refusal class and policy revision. It is
+consumed only by the matching winning claim. If the reason or volume
+changes, review the new observation. Unknown available bytes are never
+shown as zero.
+
+Release preferences group reported versions by platform, architecture and
+channel. The configured rollback slots rank independently verified entries
+behind the most recently verified release. Owner-entered dates and
+SHA-256 strings remain reported evidence. The board has no admitted
+installed-release verification source and therefore shows those versions as
+**Needs review**. Historical releases remain protected.
+
 ## 10. Agent sessions (opt-in)
+
+For Codex, Claude Code or Kimi, [choose roles](workflows.en.md) and run
+`npx briefboard serve --agents`. Use the variables below for custom commands
+with plain `npx briefboard serve`. The session CLI may label a reviewer `orchestrator`.
 
 Normally, dropping a card only changes its status. If you want, two of those
 drops can also start an agent session for the task — and two more are started by
@@ -1888,6 +2809,36 @@ sessions:   on (max 4, logs in /path/to/project/.briefboard/sessions)
 worker:     off (not configured)
 ```
 
+### Ordinary briefing output
+
+Set `BRIEFBOARD_ORDINARY_SESSION_OUTPUT=briefing` before starting the board
+only when the briefing command's stdout and stderr are disposable. The
+default is full capture. Workers, review and orchestration sessions, commands
+configured for token accounting, detached-board logs, audit records and
+existing logs keep their capture behavior.
+
+An ordinary briefing retains up to five 20 MiB output segments, for up to
+100 MiB of output per run. The current session log shows recent output with
+rollover, truncation and capture-failure notices. Rotation closes each
+segment before discarding an older owned segment. If a file is locked, its
+identity changes, or the disk is full, BriefBoard stops recording that
+briefing's output and continues draining the command's output pipes. The
+session's result still comes from the command. Remaining files are kept for
+investigation.
+
+Each capture has a new private directory in `.briefboard/sessions`. After
+closing the output, the briefing writer records the remaining files, their
+identity and change timestamps, and a seven-day retention policy for
+successful ordinary runs. A later briefing uses a new directory, and a
+restarted board can only read the settled capture. This feature does not
+sweep by age. Failed or interrupted captures and directories without a
+verified success receipt are protected. An interrupted capture without a
+receipt may need to be inspected directly in its directory.
+
+The capture directory belongs to its writer. A redirected session directory is
+refused for ordinary output. Keep active capture directories free of external
+writes and moves, including by processes under the same account.
+
 ### On Windows, if your agent is an npm shim
 
 briefboard runs the command **without a shell**. That is a security property of
@@ -2026,10 +2977,14 @@ processes. If the file is missing or unreadable the board starts with an empty
 registry and says so in its output — a lost registry costs you the session
 history, never a task.
 
-And one file per running board: `.briefboard/boards/<pid>.json`, written the
-moment the board starts listening and removed when it stops. It carries the pid,
-the address and port it actually bound, the project, the briefboard version and
-the time it started; the start-up output prints its path on the `trace:` line.
+And one file per running board: `~/.briefboard/boards/<pid>.json` — briefboard's
+own directory rather than the project's, or `$BRIEFBOARD_HOME/boards` when that
+variable is set. It is written the moment the board starts listening and removed
+when it stops, and it carries the pid, the address and port it actually bound,
+the project, the briefboard version and the time it started; the start-up output
+prints its path on the `trace:` line. It sits outside the project on purpose: a
+detached board outlives the directory it serves, so a record kept inside that
+directory would be removed while the board it describes was still running.
 This is how a separate process — `node tools/task.mjs archive`, a script of your
 own — can tell that a board is running here and where to reach it, which is
 otherwise unguessable: the port may come from a scan, from `PORT`, or from the
@@ -2138,7 +3093,10 @@ it knows the session's state and the size of the file, nothing else. It does not
 know which agent is running, and it never guesses from the output. That is also
 why an empty log under a **finished** session gets different words — there the
 emptiness is the whole story, and the runner has already written its own hint
-into the log file about the usual cause (a missing tool permission).
+into the log file: the code the session exited with, that the card carries
+nothing that session wrote, and the causes that could account for that — named,
+with none of them ranked above the rest, because nothing here measures which is
+the usual one.
 
 If you would rather watch the work as it happens, the change goes into your
 command template, not into the board. briefboard writes whatever the process
@@ -2301,8 +3259,13 @@ somebody's configuration already depends on it. A value that is neither counts
 to `sum` would hand you the doubled figure at the very moment you were trying to
 correct it, and you would have no way of telling.
 
-- the expression is applied to the tail of each session's own log — the same last
-  200 KB the log view shows;
+- the expression is applied to each session's own log, the whole of it — not the
+  last 200 KB the log view shows. That cap is a transfer cost, and counting sends
+  nothing anywhere: in `sum` mode a log past it lost every match before the cut
+  and never said so, which on a 317 KB log holding 4 000 tokens meant a card
+  reading 2 590. A log past 64 MB — a runaway, far beyond anything a session
+  writes — is read from its last 64 MB, and the card then says the figure is a
+  lower bound instead of showing a fraction as the total;
 - every match contributes the number in its **first capturing group**. In `sum`
   they are added up; in `last` the figure comes from the last match that holds a
   number, so a trailing match with nothing numeric in it does not erase the
@@ -2514,8 +3477,7 @@ project as it is.
 
 Worktrees accumulate: one per task that has ever run an isolated session, and
 nothing removes them. In this project's own repository they had grown to 86
-entries and 119 MB before anyone looked. They do no harm — the directory is
-gitignored, and neither the board nor the tests read it — but `git worktree
+entries and 119 MB before anyone looked. Neither the board nor the tests read this directory. Keep it out of Git. However, `git worktree
 list` becomes unreadable exactly when you need it, which is when you are working
 out who is working where.
 
@@ -2738,6 +3700,15 @@ again, in its own worktree, with your answers now in the description. Its branch
 and everything already committed on it are still there: restarting reuses the
 worktree, it does not start over.
 
+**If the branch is gone, the restart is refused and the answer is still saved.**
+That box starts the same worker dispatch `resume` and `rework` start, so it takes
+their branch rule: with no `task/T-0007` there is nothing to carry on, and
+starting anyway would begin from `HEAD` without the work you are answering about.
+What is refused is the restart alone. The text you typed is yours and it is
+already on the card under `### Answers`; the board says the answer was saved and
+no session was started, and why. Find the branch and press the box again — or, if
+the work really is gone, start it again deliberately.
+
 ### After review: merging and cleaning up
 
 A worker session ends by putting the task in `review`, and one step of what
@@ -2775,7 +3746,7 @@ commit on it stay. **Send back for rework** is the other ending — `review →
 in_progress` and a fresh worker session on the same branch — and it has a section
 of its own below.
 
-Three things about that block are deliberate:
+Four things about that block are deliberate:
 
 - **The state is read from git, not remembered.** The board runs
   `git merge-base --is-ancestor` against the branch your checkout is actually on,
@@ -2790,6 +3761,16 @@ Three things about that block are deliberate:
   accepted as it always could: there is nothing to check. If *two* branches match
   the task, the board says so and refuses to pick one: the accept still stands
   (the ambiguity is the board's, not your judgement's), the removal does not.
+- **A check that could not be made is not a yes.** Git answers three different
+  things here, not two. If your project keeps no git at all — no git on the
+  machine, or a directory that is not a working tree — **Accept** still works:
+  that is a fact about the project, it will read the same in a minute, and a
+  board that refused would put `done` out of reach for the whole project. The
+  answer records that the acceptance carries no merge check. If instead the check
+  itself failed — a git call that never came back, an index lock, a credential
+  helper waiting on someone — **Accept** is refused and says so. `done` is
+  terminal, the answer might be different a second later, and "nobody could ask"
+  is never reported as "the branch is not merged".
 - **A refused action says why, next to itself**, instead of vanishing or sitting
   there silently.
 
@@ -2903,15 +3884,27 @@ it began: the card is in Review because the work exists. A prerequisite that was
 reopened elsewhere does not block a correction to this task's own review comments.
 `depends` itself is untouched.
 
-**The round is derived, never stored.** `--json` carries the round the dispatch is
-beginning — one more than the `### Review verdict` sections the description
-already holds. No field is added to the backlog for it.
+**The round is recorded.** The transition out of `review` writes it onto the card,
+in the `- reworked:` field, and the round `--json` carries is that count plus one.
+Counting the `### Review verdict` sections the description holds is the fallback,
+and only for a card that carries no record. A dispatch that starts no session
+takes the record back out along with the status: a round nothing was dispatched
+for is not a round.
 
-Two things are refused before anything is written: a card that is not in `review`,
-and a card with an agent session already running on it (on a card in Review that
-is the review session, and moving the card out from under it buys nothing). A
-dispatch that reaches no session at all — a setup command that fails, a worktree
-that cannot be made — puts the card back to **`review`**, where it came from.
+**One thing is refused before anything is written:** a card that is not in
+`review`. An agent session already running on the task also stops the dispatch —
+on a card in Review that is usually the review session, and moving the card out
+from under it buys nothing — but *when* it stops is decided by whose session it
+is. One this board started is seen before the write, and the refusal leaves the
+card untouched. One started by a **second board on the same project** is not: a
+board reads its own session records, so the transition and the round are written,
+the registry file then refuses the dispatch, and both are given back — the answer
+is a 200 carrying `rolledBack`, and the card is in `review` again. The command
+prints the same exit code (`9`) for either, and names the status it found.
+
+A dispatch that reaches no session for any other reason — a setup command that
+fails, a worktree that cannot be made — puts the card back to **`review`** the
+same way, where it came from.
 
 ### When the session dies: resuming the work
 
@@ -3259,16 +4252,18 @@ wrong:
 node tools/task.mjs validate
 ```
 
-It catches duplicate IDs, broken headers, invalid `status`/`type` values, and
-dangling links to briefs that do not exist. Fix the reported problems and run it
-again until it prints `OK`.
+It catches duplicate IDs, broken headers, invalid `status`/`type` values, dates
+that do not match the format or the status, unreadable entries in `labels`,
+`depends` and `briefs`, and dangling links to briefs that do not exist. Fix the
+reported problems and run it again until it prints `OK`.
 
 **The board is not reachable from another machine.** That is by design. The
 server binds to loopback (`127.0.0.1`) so the board and its writing endpoint are
 not exposed without authentication. If you genuinely need a network bind, set
-`HOST` or `AGENTBOARD_HOST` explicitly (for example
-`HOST=0.0.0.0 node server/server.js`) — the server will print a `WARNING` — and
-read [SECURITY.md](../../SECURITY.md) first.
+`AGENTBOARD_HOST` explicitly (for example
+`AGENTBOARD_HOST=0.0.0.0 node server/server.js`) — the server will print a
+`WARNING` — and read [SECURITY.md](../../SECURITY.md) first. A bare `HOST` will
+not do it: the server ignores it and says so on the way up.
 
 **I dropped a card but no session started.** Check the server's start-up output
 first: it prints `sessions: on ...` or `sessions: off (<reason>)` for the
@@ -3276,7 +4271,7 @@ briefing command, a `worker: ...` line for `BRIEFBOARD_WORKER_CMD` and a
 `review: ...` line for `BRIEFBOARD_REVIEW_CMD` — a drop into In Progress
 reads the second line, not the first, and the review button the third.
 `not configured` means the command is unset or empty;
-`non-loopback bind` means you started the board with `HOST`/`AGENTBOARD_HOST`
+`non-loopback bind` means you started the board with `AGENTBOARD_HOST`
 pointing off loopback, which disables sessions on purpose; `invalid command
 template` means the template could not be parsed (usually an unclosed quote);
 `no profiles configured` means that template uses `{profile}` while

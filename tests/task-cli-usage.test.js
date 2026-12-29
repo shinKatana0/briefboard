@@ -41,6 +41,7 @@ describe('task.mjs refuses what a subcommand has no place for (T-0220)', () => {
   // claim "checked all of them" is checked rather than asserted. `{id}` is
   // replaced by a real task id and `{other}` by a second one.
   const TOO_MANY = {
+    insights: ['insights', 'status', 'now'],
     add: ['add', 'Fix the thing', '--title', 'Fix the thing'],
     status: ['status', '{id}', 'open', 'now'],
     priority: ['priority', '{id}', 'Critical', 'now'],
@@ -58,9 +59,23 @@ describe('task.mjs refuses what a subcommand has no place for (T-0220)', () => {
     'review-start': ['review-start', '{id}', '{other}'],
     rework: ['rework', '{id}', '{other}'],
     resume: ['resume', '{id}', '{other}'],
+    // One task per call here too: the brief is a FLAG, so a second bare word is
+    // the mistake the hint answers (T-0350).
+    'acceptance-review': ['acceptance-review', '{id}', '{other}'],
+    // The criterion is a flag as well (T-0384), and a bare number after the id
+    // is the wrong call the hint answers.
+    'review-record': ['review-record', '{id}', '3'],
+    // Takes NO positional at all (T-0488): the subject is a flag, because the
+    // thing decided about is not always a task. A single bare id is already one
+    // too many, and it is the shape the hint is aimed at.
+    'decision-record': ['decision-record', '{id}'],
     archive: ['archive', 'now'],
     board: ['board', 'now'],
     sessions: ['sessions', 'now'],
+    // One task per call: a second bare word is not a second record to release
+    // (T-0406), and a command that silently released the first would be the
+    // T-0220 shape on the one operation here nobody can undo.
+    'release-session': ['release-session', '{id}', '{other}'],
     validate: ['validate', 'now'],
   };
 
@@ -77,6 +92,14 @@ describe('task.mjs refuses what a subcommand has no place for (T-0220)', () => {
   // A list built from the CLI's own help line, not from this file: a thirteenth
   // subcommand must either be covered here or fail this test. That is how the
   // same list went stale twice before (T-0179, T-0215).
+  //
+  // What the comparison is worth changed with T-0307. The help line was itself a
+  // hand-written string until then, so this test held two hand-written lists
+  // against each other and caught only the case where exactly ONE of them was
+  // updated — a subcommand added to SPECS and to neither list was dispatched by
+  // the CLI and stayed green here. The line is derived from SPECS now, so the
+  // left side of this assertion IS the dispatch table: a subcommand that exists
+  // fails this test until it is covered below.
   it('the calls above cover every subcommand the CLI dispatches', () => {
     const help = runCli(makeTmpRoot(), []).stdout;
     const listed = /commands: (.+?)\s+\(see/.exec(help);

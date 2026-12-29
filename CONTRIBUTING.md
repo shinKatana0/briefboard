@@ -1,18 +1,35 @@
 # Contributing
 
-Thanks for your interest in improving briefboard (formerly named `agentboard`).
-This project runs its own work through the same task workflow it ships, so
-contributions follow that process.
+For a first contribution, read the [user guide](doc/guide/guide.en.md),
+then check the task workflow below before editing.
 
 ## Repository layout
 
-`server/` (Node with no dependencies), `ui/index.html` (vanilla JS),
-`tools/task.mjs` (CLI).
+- `bin/briefboard-init.mjs` installs, updates and starts the board.
+- `server/` handles local requests. The browser UI lives in `ui/index.html`.
+- `tools/task.mjs` manages tasks from the terminal.
+- `agents/`, `AGENTS.md` and `CLAUDE.md` ship with the product. Keep
+  contributor-only instructions here so they stay out of user projects.
 
-`AGENTS.md` and `CLAUDE.md` are shipped in the npm package and copied into a
-user's project by `briefboard init`; this file is not. So anything true only of
-this repository — the commands below, the dependency policy, the comment style —
-belongs here, not there.
+## What this checkout is not
+
+Cloning the repository does not put `briefboard` on PATH. To run your local
+changes, use the entry point named in `package.json` directly. There is no
+`bin/briefboard.mjs`. For example, to list running boards, use
+
+```bash
+node bin/briefboard-init.mjs status --all-projects
+```
+
+For the CLI installed on PATH, the equivalent is `briefboard status --all-projects`.
+The role instructions ship with the product and use that shorter form. There is
+no `npm run` script for it.
+
+Some isolated Bash tools reject paths containing the string `eval`, even in a
+filename such as `doc/eval/`. That directory is absent from the public tree.
+This external tool limitation (T-0444) can affect other paths too. Use your
+authorized file viewer or PowerShell within your own worktree. Keep all
+isolation and permission checks in place.
 
 ## Task workflow
 
@@ -26,7 +43,7 @@ backlog → open → ready → in_progress → review → done   (or → cancell
 There are two roles:
 
 - **Orchestrator** — owns the backlog, writes briefs, assigns work, reviews and
-  merges. The only role that sets `backlog/open/ready/review/done/cancelled`.
+  merges. Only this role sets `open`, `ready`, `done` or `cancelled`.
 - **Worker** — picks up a `ready` task, implements exactly what its brief
   describes, and moves it `ready → in_progress` then `in_progress → review`.
 
@@ -65,7 +82,7 @@ node tools/task.mjs validate
 Tests use the built-in Node.js test runner — no test framework to install:
 
 ```bash
-npm test             # the full suite, compact output (needs Node >= 21, see below)
+npm test             # the full suite, compact output (needs Node >= 22, see Requirements)
 npm run test:verbose # the same suite with a line per test (spec reporter)
 ```
 
@@ -81,6 +98,77 @@ characters. The absolute figures are dated because the suite grows and they grow
 with it — the previous pair was taken at 759 tests and had gone stale by a
 factor of two and a half (T-0257). The ratio is what they are quoted for, and
 that one does not shrink.
+
+### One suite at a time on a machine
+
+A run takes the machine's turn before it starts, and a second run waits for it.
+You do not have to do anything for this, and it costs a run that is alone
+nothing at all.
+
+It is there because two suites at once do not merely take longer — they
+**manufacture failures indistinguishable from regressions**. Measured over one
+day of parallel work (2026-08-26): a run cut off at a caller's ten-minute
+ceiling after 598762 ms; a run that came back `EXIT=127` with no summary; two
+`tests/git-budget.test.js` failures that were load; and `fail 2` in two files
+the branch under test did not touch, green on a re-run once the other suite had
+cleared. Each cost a re-run and a paragraph of explanation. The expensive case
+has not happened yet: someone who has learnt to discount failures in files they
+did not touch is how a real regression gets waved through.
+
+What you will see when the machine is busy:
+
+```
+briefboard: waiting for the full test run already in flight on this machine —
+pid 41234, running 87.4s in C:\repo\briefboard\.claude\worktrees\agent-a68b1a4.
+1 run ahead of this one; waited 12.5s of at most 1800.0s (T-0428).
+```
+
+repeated every fifteen seconds until it is this run's turn, because a wait that
+goes quiet is indistinguishable from a hang.
+
+The queue is one file per run under briefboard's own directory
+(`$BRIEFBOARD_HOME/test-runs`, `~/.briefboard/test-runs` by default), and a
+waiter judges the run ahead of it by asking the operating system whether it is
+still alive — never by how old the file is. A run killed hard leaves its entry
+behind and the next run clears it, so a crashed suite cannot wedge the machine.
+After half an hour a waiter starts **anyway**, loudly: never running the suite
+again would cost more than running it beside a holder that is wedged rather than
+busy. `BRIEFBOARD_TEST_LOCK_MS` moves that limit.
+
+A run is two processes, and the entry is named for both: `<wrapper>.json` while
+the wrapper is starting, `<wrapper>-<runner>.json` once the `node --test` child
+that executes the suite exists. It is alive while EITHER of them is. That
+matters when a run is stopped from outside — an agent's timeout, a killed
+terminal — because on POSIX the runner is spawned into a process group of its
+own and goes on executing the suite with its wrapper gone (on Windows libuv's
+job object takes it down with the wrapper, so the state does not arise there). A
+waiter that meets one says so and names the command that ends it:
+
+```
+briefboard: waiting for the full test run already in flight on this machine — pid 15, …
+  Its wrapper is gone and the suite it started is still running as pid 23: a run
+  stopped from outside stops the process you can see, not the one doing the work (T-0465).
+  It has the machine until it ends by itself. To end it now: kill -9 -23
+```
+
+A run ended by a signal it can actually catch is a different ending, and the
+wrapper owes three things there (T-0474). It ends the suite first — on POSIX
+nothing else reaches it — then hands the turn back, and then **dies of that
+signal** rather than exiting with a code of its own. The last one is not
+bookkeeping: `1` is what a red suite exits with, so a wrapper that exited 1 on a
+Ctrl-C left a shell, a loop over `npm test`, or a CI step with no way to tell a
+cancelled run from a failing one. A signalled run now ends as `$?` 130 or 143,
+which no run of this wrapper produces for any other reason.
+
+Windows reaches none of that and does not need to. Measured (node v24.18.0):
+`process.kill(pid, 'SIGTERM')` there is a `TerminateProcess`, so no handler runs
+at all — the only signal a process really receives is a console Ctrl-C, and the
+console delivers it to everything attached, the runner included, since it is not
+detached on that platform. A signalled run on Windows is therefore a hard kill,
+and what covers the entry it leaves is the liveness rule above.
+
+On CI there is nothing to configure: runs are one per machine, the queue is
+empty, and the wait is zero.
 
 ### Measure a budget before you argue about it
 
@@ -99,6 +187,12 @@ wrapper writes `<dir>/run-<pid>.json` with the run's wall time, what every test
 FILE cost under `files`, the ten longest
 stretches with no mark printed, and how long every test took. Keep the directory
 outside the working copy, or the run's own dirty check will fail it, and rightly.
+
+The four-concurrent-suites rig below is the one place that must NOT queue — it
+exists to measure the suite under load, and the queue is what takes the load
+away. Give each of the four `BRIEFBOARD_TEST_LOCK_MS=0`, which means "do not
+wait at all"; every one of them then says in its own log that it started beside
+the others, so nobody reads those numbers as a quiet run.
 
 What settles an argument is a RATIO, never a threshold: run it once quiet and
 once under load — four concurrent suites is the rig this repository argues about
@@ -134,6 +228,20 @@ machine, 114k from the eight files that removed nothing at all, in the same
 `%TEMP%` this repository measures teardown and spawn latency in.
 `tests/suite-hygiene.test.js` bans the raw call and `tests/temp-dirs.test.js`
 holds the helper to the promise.
+
+The one ending neither the hook nor the exit handler can reach is a process that
+is **killed** — which is how the silence watchdog ends a hung run, and how a
+caller's timeout ends any run. Those directories used to stay for good: 1944 of
+them here on 2026-08-27, 953 made in a single day of parallel work. So the name
+carries the pid of the process that made it, and a run sweeps, before it starts,
+the ones whose pid the operating system no longer knows — by liveness and never
+by age, because no age threshold can tell a directory a live run is using from
+one a killed run abandoned. A name with no pid in it predates that change and is
+only counted; `node tools/test-run.mjs --sweep-legacy` removes those and nothing
+else, refuses while another run is in flight, and runs no tests.
+`BRIEFBOARD_TMP_SWEEP_MS` bounds the removing, and `0` turns the sweep off — which
+is what the four-concurrent-suites rig above needs, since it measures this very
+`%TEMP%`.
 
 What lives in such a directory: project fixtures, and — when a test has to
 change what the server serves — a throwaway copy of the install tree
@@ -181,11 +289,14 @@ habits caused it, and five rules keep it impossible:
   (651.5s to 212.7s) while the number of files over the limit went from one to
   eight, because the nine pieces now wait on each other. A gate that a correct
   fix makes worse is not a gate. On top of that the suite costs 706.0s here
-  against 169s on CI — 4.2x, it is `spawnSync`-bound and a Windows spawn costs
-  what a Linux one does not — so no single value means the same thing on both
-  machines. The table prints the run's mean concurrency beside the totals for
-  exactly this reason; read the totals with it, and re-measure a suspect file
-  **alone** before concluding it grew.
+  against 169s on CI's Linux runners — 4.2x, it is `spawnSync`-bound and a
+  Windows spawn costs what a Linux one does not — so no single value means the
+  same thing on both machines. Since T-0482 the CI matrix covers Windows as
+  well as Linux, and no run of that job has ever happened — so nothing has
+  measured what it costs there, and it has no budget written for it. The
+  table prints the run's mean concurrency beside the totals for exactly this
+  reason; read the totals with it, and re-measure a suspect file **alone**
+  before concluding it grew.
 - **A run that goes silent is killed.** Failing the test is not the same as
   ending the run. A test that hangs while holding the event loop open — a live
   timer, a server still listening — was reported failed at the limit and then
@@ -378,5 +489,33 @@ what guarantees the lag ends.
 
 ## Requirements
 
-- Node.js >= 21 (the `npm test` glob only expands correctly from Node 21.0.0; see
-  task T-0041 in the backlog for the empirical detail).
+**There are two Node floors here, for two different audiences, and they are not
+the same number.**
+
+- **Using briefboard: Node.js >= 21.** That is `engines.node` in `package.json`
+  and it is what someone installing the package needs. It is not a declaration:
+  the `engines floor` job in `.github/workflows/test.yml` reads the version out
+  of `engines.node`, installs exactly that one, and drives the packed tarball on
+  it — `briefboard init`, `tools/task.mjs`, and the board answering
+  `/api/board` (T-0339).
+- **Running this repository's test suite: Node.js >= 22.** Measured 2026-08-24
+  on Linux, in Docker, matching CI's Linux runners rather than the maintainer's
+  Windows box:
+  `tests/test-run.test.js` is 35 pass / 0 fail on node:22 and node:24, and
+  **27 pass / 8 fail / 0 cancelled, exit 1** on node:21. `cancelled 0` is the
+  load-bearing figure — those eight are the node version and not a loaded
+  machine. Five of them are the per-file table T-0335 added; the rest are the
+  T-0124 kill-report cases and `--timing-dir` (T-0336, T-0338).
+
+The two floors stay apart because **the published package does not carry the
+test tooling**: `files` in `package.json` ships neither `tests/` nor
+`tools/test-run.mjs`, so nothing a user installs ever needs Node 22. The product
+itself runs on 21 — the same Linux images run the CLI and two server suites at
+113 pass / 0 fail.
+
+This document used to state one number for both, and it was the wrong one: a
+contributor on Node 21 got eight failures it promised they would not (T-0338).
+
+The `npm test` glob only expands correctly from Node 21.0.0 (task T-0041 in the
+backlog has the empirical detail). That constraint is still true and no longer
+binds anything, because the suite's own floor is above it.

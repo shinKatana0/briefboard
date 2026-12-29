@@ -20,7 +20,7 @@ const { spawnSync, spawn } = require('node:child_process');
 
 // `fetch` shadows the global one on purpose: bounded, so no request here can
 // hang the run (T-0124).
-const { fetch, waitForExit, stopProcess } = require('./helpers/bounded.js');
+const { fetch, waitForExit, stopProcess, SPAWNED_LIFETIME_BUDGET_MS } = require('./helpers/bounded.js');
 // A failing assertion here says what the board answered — code and body (T-0134).
 const { readJson, answerOf } = require('./helpers/response.js');
 const { freePort, occupyPort, waitForBanner } = require('./helpers/board.js');
@@ -273,7 +273,9 @@ describe('briefboard init into a project that already exists', () => {
         'briefboard init - installing into DIR',
         '',
         'Done. Next steps:',
-        '  briefboard serve              # start the board at http://localhost:4571',
+        '  npx briefboard serve          # run without a global install, then open the printed URL',
+        '  npx briefboard agents         # check optional coding tools without starting them',
+        '  briefboard serve              # alternative with the CLI installed on PATH',
         '  node server/server.js         # the same board, started directly',
         '  node tools/task.mjs add --type feature --priority Major --title "..."',
         '  node tools/task.mjs list',
@@ -568,10 +570,46 @@ describe('briefboard serve', () => {
   });
 });
 
+describe('briefboard help', () => {
+  it('shows agent choices without inspecting the project or saving roles', () => {
+    const cwd = makeTmpDir();
+    for (const flag of ['--help', '-h']) {
+      const result = spawnSync(process.execPath, [BIN_PATH, 'agents', flag], {
+        cwd, encoding: 'utf8', timeout: SPAWNED_LIFETIME_BUDGET_MS,
+        env: { ...process.env, AGENTBOARD_ROOT: path.join(cwd, 'missing') },
+      });
+      assert.strictEqual(result.status, 0, result.stderr);
+      assert.match(result.stdout, /codex, claude or kimi/);
+      assert.match(result.stdout, /agents --worker codex --reviewer claude --save/);
+      assert.match(result.stdout, /serve --agents/);
+      assert.doesNotMatch(result.stdout, /Project |detected /);
+      assert.deepStrictEqual(fs.readdirSync(cwd), []);
+    }
+  });
+
+  it('explains setup and opt-in features without installing the board', () => {
+    const cwd = makeTmpDir();
+    for (const flag of ['--help', '-h', 'help']) {
+      const result = spawnSync(process.execPath, [BIN_PATH, flag], {
+        cwd, encoding: 'utf8', timeout: SPAWNED_LIFETIME_BUDGET_MS,
+      });
+      assert.strictEqual(result.status, 0, result.stderr);
+      assert.match(result.stdout, /npx briefboard init/);
+      assert.match(result.stdout, /npx briefboard serve --agents/);
+      assert.match(result.stdout, /Collection is opt-in/);
+      assert.match(result.stdout, /agents --worker codex --reviewer claude --save/);
+      assert.deepStrictEqual(fs.readdirSync(cwd), []);
+    }
+  });
+});
+
 describe('briefboard <unknown command>', () => {
-  it('names serve in the usage line', () => {
+  it('names every command in the usage line', () => {
     const res = spawnSync(process.execPath, [BIN_PATH, 'bogus'], { cwd: makeTmpDir(), encoding: 'utf8' });
     assert.notStrictEqual(res.status, 0);
-    assert.match(res.stderr, /Usage: briefboard \[init\|update \[--apply\] \[--force\]\|serve \[--port N\]\|--version\]/);
+    assert.match(
+      res.stderr,
+      /Usage: briefboard \[init\|update \[--apply\] \[--force\]\|serve \[--port N\] \[--detach\] \[--agents\]\|status \[--all-projects\]\|stop \[--pid N\] \[--all-projects\]\|insights <command>\|agents\|--version\]/
+    );
   });
 });

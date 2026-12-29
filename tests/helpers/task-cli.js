@@ -15,19 +15,67 @@ const { beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 
 const { parseBacklog } = require('../../server/parser.js');
 const { tempDir } = require('./tmp.js');
 
 const CLI_PATH = path.join(__dirname, '..', '..', 'tools', 'task.mjs');
 
-/** Run `node tools/task.mjs <args>` against an isolated AGENTBOARD_ROOT. Never throws. */
-function runCli(root, args, input) {
+/**
+ * Run `node tools/task.mjs <args>` against an isolated AGENTBOARD_ROOT. Never
+ * throws for anything the CLI does — a non-zero exit and a stack on stderr both
+ * come back in the result.
+ *
+ * It DOES throw when the call itself cannot work: a synchronous run while this
+ * process is serving HTTP is refused by helpers/sync-spawn.js before the child
+ * starts, because it would deadlock and report a slow endpoint (T-0356). Use
+ * runCliAsync below in that case.
+ *
+ * `env` adds to the child's environment for this call only, which is how a test
+ * gives one run a setting without setting it in the parent — where it would
+ * outlive the test and reach every later spawn in the file (T-0350 needs the
+ * model variables for exactly one command at a time). An entry set to undefined
+ * is REMOVED, so a test can also prove the unset case in a shell that has it set.
+ */
+function runCli(root, args, input, env = {}) {
+  const childEnv = { ...process.env, AGENTBOARD_ROOT: root, ...env };
+  for (const [name, value] of Object.entries(env)) if (value === undefined) delete childEnv[name];
   return spawnSync(process.execPath, [CLI_PATH, ...args], {
-    env: { ...process.env, AGENTBOARD_ROOT: root },
+    env: childEnv,
     encoding: 'utf8',
     input,
+  });
+}
+
+/**
+ * The same run, without blocking this process (T-0350). `spawnSync` holds the
+ * event loop for the whole child, so a test whose CLI run talks to an http
+ * fixture STARTED IN THIS PROCESS deadlocks: the request arrives at a server
+ * that cannot be given a turn until the child it is waiting for has exited. The
+ * symptom is the child's own timeout, twenty seconds later, which reads like a
+ * slow endpoint rather than like a test that cannot work.
+ *
+ * Resolves with the same `{ status, stdout, stderr }` shape runCli returns, so a
+ * test that grows a fixture only has to add an await.
+ */
+function runCliAsync(root, args, input, env = {}) {
+  const childEnv = { ...process.env, AGENTBOARD_ROOT: root, ...env };
+  for (const [name, value] of Object.entries(env)) if (value === undefined) delete childEnv[name];
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI_PATH, ...args], { env: childEnv });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+    child.on('error', reject);
+    child.on('close', (status) => resolve({ status, stdout, stderr }));
+    if (input !== undefined) child.stdin.end(input);
+    else child.stdin.end();
   });
 }
 
@@ -149,6 +197,7 @@ function scopedBacklog() {
 module.exports = {
   CLI_PATH,
   runCli,
+  runCliAsync,
   makeTmpRoot,
   backlogPath,
   briefDir,

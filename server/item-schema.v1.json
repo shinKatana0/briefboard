@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/shinKatana0/briefboard/schema/item/v1.json",
+  "title": "briefboard external item, version 1",
+  "description": "One structured item handed to briefboard by a producer outside it. This document is the contract: it is read at load by server/items.js, so the field names and the version below are the ones the boundary really enforces rather than a description of them. An item is not a task: accepting one creates no task and moves no task's status.",
+  "type": "object",
+  "required": ["schema_version", "producer", "item_id", "statement"],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "The version of this contract the payload is written against. Required and explicit: a version this build does not understand is refused, and the refusal names the version received and the versions understood."
+    },
+    "producer": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Who the submission claims to be from. Read from the payload and never inferred from the environment (T-0376). A string, not a registration: there is no producer catalogue and no enrolment step, and the board treats this as untrusted data like any other supplied value."
+    },
+    "item_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The producer's own id for this item. The board does not allocate it and does not interpret it."
+    },
+    "statement": {
+      "type": "string",
+      "minLength": 1,
+      "description": "What happened, in the producer's words. Untrusted text: stored as given and never executed, resolved or trusted."
+    },
+    "evidence": {
+      "type": "array",
+      "description": "Zero or more typed references to something that exists. The trust class of each entry is DERIVED from its type by the board and is never carried in the payload; see $defs.evidence.",
+      "items": { "$ref": "#/$defs/evidence" }
+    },
+    "context": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Free-form producer context. Carried and never interpreted."
+    }
+  },
+  "$defs": {
+    "evidence": {
+      "type": "object",
+      "required": ["type", "ref"],
+      "additionalProperties": true,
+      "description": "There is deliberately no `class` property here, and none may be added. The class is a property of the TYPE, fixed in server/parser.js (EVIDENCE_CLASSES) and read back by the board every time. A `class` key placed in an entry by a producer is carried as an unknown field and changes nothing about what is read. A type this build does not know reads as UNKNOWN and is never treated as observed.",
+      "properties": {
+        "type": {
+          "type": "string",
+          "minLength": 1,
+          "description": "What kind of thing `ref` points at. The known types and the class each one carries are briefboard's, not the producer's; an unrecognised one is stored and reads as UNKNOWN."
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The reference itself, in whatever form the type implies. Never dereferenced by the board."
+        },
+        "at": {
+          "type": "string",
+          "description": "The point the reference is read at, when the type has one (a commit, for an artifact)."
+        }
+      }
+    }
+  }
+}

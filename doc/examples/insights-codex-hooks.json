@@ -1,0 +1,31 @@
+{
+  "description": "Explicitly enrolled local BriefBoard Insights Codex observations.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/briefboard/bin/briefboard insights codex-hook",
+            "commandWindows": "C:\\BriefBoard\\accepted\\bin\\insights-codex-hook.cmd",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "other",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/briefboard/bin/briefboard insights codex-hook",
+            "commandWindows": "C:\\BriefBoard\\accepted\\bin\\insights-codex-hook.cmd",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -31,7 +31,8 @@ regardless of the tool.
 - Backlog validation: `node tools/task.mjs validate` checks the structure of
   `doc/backlog.md` — and of `doc/backlog-archive.md` when the project has one
   (duplicate IDs, invalid `status`/`type`, broken headers, references to
-  non-existent briefs, broken or circular `depends`; logic in
+  non-existent briefs, `depends` that is self-referential, dangling or circular,
+  and `depends`/`briefs` entries the parser cannot read at all; logic in
   `server/validate.js`).
 
 ## The rules of the project you are working in

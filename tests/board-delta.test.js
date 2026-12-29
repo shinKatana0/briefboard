@@ -16,6 +16,7 @@ const { fetch } = require('./helpers/bounded.js');
 const { startBoard } = require('./helpers/board.js');
 const { SPAWN_WAIT_BUDGET_MS } = require('./helpers/wait.js');
 const { tempDir } = require('./helpers/tmp.js');
+const { removeOrReport } = require('./helpers/rm.js');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -53,7 +54,7 @@ async function setup(text) {
 
 afterEach(async () => {
   while (activeServers.length) await activeServers.pop().stop();
-  while (activeRoots.length) fs.rmSync(activeRoots.pop(), { recursive: true, force: true });
+  while (activeRoots.length) removeOrReport(activeRoots.pop());
 });
 
 // An SSE connection that keeps the parsed board frames, in arrival order.

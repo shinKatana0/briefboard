@@ -26,6 +26,10 @@ const { fetch, SESSION_START_TIMEOUT_MS } = require('./helpers/bounded.js');
 // A failing assertion here says what the board answered — code and body (T-0134).
 const { readJson, answerOf } = require('./helpers/response.js');
 const { startBoard } = require('./helpers/board.js');
+// The FILE two boards share, read as the product reads it: a record another
+// board wrote is the fixture of the tests below, and a hand-written one would
+// prove nothing about what a second board actually leaves behind (T-0390).
+const { readSessionRegistry } = require('../server/sessions.js');
 const { removeTree } = require('./helpers/rm.js');
 const { tempDir } = require('./helpers/tmp.js');
 
@@ -218,6 +222,74 @@ function open(server, id = 'T-0011') {
 // ---------- the worker session ----------
 
 describe('POST /api/task/:id/start with BRIEFBOARD_WORKER_CMD', () => {
+  it('guards an explicit heavy worker before artifacts, preserves rollback, and consumes only one local claim', {
+    skip: !['linux', 'win32'].includes(process.platform) && 'requires a supported local fixture filesystem',
+  }, async t => {
+    const home = fs.realpathSync(tempDir('briefboard-heavy-policy-home-'));
+    const card = (id, status, profile, round = '') => [
+      `## ${id} · Major · Synthetic task`, '- type: feature', `- status: ${status}`,
+      '- created: 2026-01-01 00:00:00', '- closed: —', `- briefs: ${id}-01`,
+      profile ? `- profile: ${profile}` : '', round, '',
+    ].filter((line, index) => line || index === 8).join('\n');
+    const root = makeRepoRoot('# Backlog\n\n' + [
+      card('T-0013', 'ready', 'heavy'), card('T-0014', 'ready', ''),
+      card('T-0015', 'review', 'heavy', '- reworked: 2'), card('T-0016', 'in_progress', 'heavy'),
+    ].join('\n\n') + '\n');
+    git(['branch', 'task/T-0015'], root);
+    git(['branch', 'task/T-0016'], root);
+    const server = await startServer(root, { BRIEFBOARD_HOME: home, BRIEFBOARD_WORKER_CMD: PRINT_CWD, BRIEFBOARD_PROFILES: 'heavy,normal' });
+    const settings = () => fetch(server.baseUrl + '/api/storage/settings').then(readJson);
+    async function post(route, data = {}) {
+      return fetch(server.baseUrl + route, { method: 'POST', timeoutMs: SESSION_START_TIMEOUT_MS,
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+    }
+    const defaults = await settings();
+    const save = await post('/api/storage/settings/save', { scope: 'global', revision: defaults.revision,
+      values: { warningGiB: 1000000, criticalGiB: 1000000, heavyProfiles: ['heavy'] } });
+    if (process.platform === 'win32' && save.status === 409) {
+      assert.equal((await readJson(save)).reason, 'storage-policy-held');
+      assert.equal((await settings()).revision, defaults.revision);
+      assert.equal(sessionLogs(root).length, 0);
+      t.diagnostic('Native Windows authority held this one synthetic settings directory');
+      return;
+    }
+    assert.equal(save.status, 200, JSON.stringify(await save.clone().json()));
+    await readJson(save);
+    const rejectedRework = await readJson(await post('/api/task/T-0015/rework'));
+    assert.equal(rejectedRework.session, 'storage-critical');
+    assert.equal(rejectedRework.rolledBack, true);
+    const reviewed = JSON.parse(cliOk(root, ['show', 'T-0015']).stdout);
+    assert.equal(reviewed.status, 'review');
+    assert.equal(reviewed.reworked, 2);
+    const rejectedResume = await readJson(await post('/api/task/T-0016/resume'));
+    assert.equal(rejectedResume.session, 'storage-critical');
+    assert.equal(rejectedResume.status, 'in_progress');
+    assert.equal(Object.hasOwn(rejectedResume, 'rolledBack'), false);
+    const rejectedStart = await readJson(await start(server));
+    assert.equal(rejectedStart.session, 'storage-critical');
+    assert.equal(rejectedStart.rolledBack, true);
+    assert.equal(statusOf(root), 'ready');
+    assert.equal(fs.existsSync(worktreePath(root, 'T-0013')), false);
+    assert.equal(fs.existsSync(worktreePath(root, 'T-0015')), false);
+    assert.equal(fs.existsSync(worktreePath(root, 'T-0016')), false);
+    assert.deepEqual(sessionLogs(root), []);
+    const { refusal } = await settings();
+    assert.equal(refusal.taskId, 'T-0013');
+    assert.equal(refusal.profile, 'heavy');
+    const override = await post('/api/storage/override', { id: refusal.id });
+    assert.equal(override.status, 200);
+    assert.equal((await readJson(override)).refusal.overrideReady, true);
+    assert.equal((await readJson(await start(server, 'T-0014'))).session, 'started');
+    assert.equal((await settings()).refusal.overrideReady, true, 'implicit default must not consume the grant');
+    assert.equal((await readJson(await start(server))).session, 'started');
+    assert.equal((await settings()).refusal, null);
+    const repeat = await post('/api/storage/override', { id: refusal.id });
+    assert.equal(repeat.status, 409);
+    assert.equal((await readJson(repeat)).reason, 'storage-override-expired');
+    await waitFor(() => readSessionLogs(root).split('\n').filter(line => line.includes('worktrees')).length >= 2,
+      undefined, 'both authorized fixture workers to print from their isolated worktrees');
+  });
+
   it('starts the session inside its own git worktree, on branch task/T-NNNN', async () => {
     const root = makeRepoRoot();
     const beforeHead = git(['rev-parse', 'HEAD'], root);
@@ -302,6 +374,105 @@ describe('POST /api/task/:id/start with BRIEFBOARD_WORKER_CMD', () => {
     assert.strictEqual(data.session, 'started', answerOf(data));
     await waitFor(() => /configured T-0013/.test(readSessionLogs(root)), SPAWN_WAIT_BUDGET_MS, 'the configured command');
     assert.doesNotMatch(readSessionLogs(root), /INJECTED/);
+  });
+});
+
+// ---------- every refusal names its class (T-0323) ----------
+//
+// /done and /remove-worktree have always answered a refusal with `{error,
+// reason}`; /start and /review sent `{error}` alone, so `tools/task.mjs start`
+// told /start's TWO different 409s apart by matching the server's own English.
+// The point of these tests is that the field exists for every class the endpoint
+// can refuse with — enumerated, not spot-checked on one of them — and that adding
+// it broke nothing for a client reading the message.
+describe('POST /api/task/:id/start answers every refusal with a machine-readable reason (T-0323)', () => {
+  // T-0013 is `ready` and depends on T-0011, which is in `backlog` and therefore
+  // unfinished: that is the dependency gate. T-0011 itself is the status gate.
+  function backlogWithBlockedTask() {
+    return [
+      '# Backlog\n',
+      '## T-0011 · Major · Backlog task',
+      '- type: feature',
+      '- status: backlog',
+      '- created: 2026-01-01 00:00:00',
+      '- closed: —',
+      '- briefs: ',
+      '',
+      '## T-0013 · Major · Ready task',
+      '- type: feature',
+      '- status: ready',
+      '- created: 2026-01-01 00:00:00',
+      '- closed: —',
+      '- briefs: T-0013-01',
+      '- depends: T-0011',
+      '',
+    ].join('\n');
+  }
+
+  // Every class /start can refuse with, in one table. A new refusal added to the
+  // endpoint without a row here is the thing this shape is meant to make obvious.
+  const REFUSALS = [
+    { what: 'an id the board has never heard of', id: 'T-9999', status: 404, reason: 'no-task' },
+    { what: 'a task that is not ready', id: 'T-0011', status: 409, reason: 'bad-status' },
+    { what: 'a task whose prerequisite is unfinished', id: 'T-0013', status: 409, reason: 'blocked' },
+  ];
+
+  for (const refusal of REFUSALS) {
+    it(`${refusal.what} is ${refusal.status} with reason ${refusal.reason}`, async () => {
+      const root = makeRepoRoot(backlogWithBlockedTask());
+      const server = await startServer(root, { BRIEFBOARD_WORKER_CMD: PRINT_CWD });
+
+      const res = await start(server, refusal.id);
+      const data = await readJson(res);
+
+      assert.strictEqual(res.status, refusal.status, answerOf(data));
+      assert.strictEqual(data.reason, refusal.reason, answerOf(data));
+      // The message did not go away when the field arrived: an existing client
+      // that reads it, and a person reading the board's answer, both still get a
+      // sentence (T-0323).
+      assert.ok(data.error, `${refusal.reason} must still say it in words: ${answerOf(data)}`);
+    });
+  }
+
+  // The two 409s are the whole reason this card exists: same endpoint, same
+  // status code, and until `reason` existed only the wording separated them.
+  it('the two 409s carry DIFFERENT reasons, which is what the message used to have to do', async () => {
+    const root = makeRepoRoot(backlogWithBlockedTask());
+    const server = await startServer(root, { BRIEFBOARD_WORKER_CMD: PRINT_CWD });
+
+    const gate = await readJson(await start(server, 'T-0011'));
+    const blocked = await readJson(await start(server, 'T-0013'));
+
+    assert.strictEqual(gate.reason, 'bad-status');
+    assert.strictEqual(blocked.reason, 'blocked');
+    assert.notStrictEqual(gate.reason, blocked.reason);
+    // And the blocked one still names what is holding it, which is the half of
+    // the message a reader needs and no reason code can carry.
+    assert.match(blocked.error, /T-0011/, answerOf(blocked));
+  });
+
+  // The reasons are the CLI's exit-code names, not a parallel vocabulary: a new
+  // spelling for a class that already has one is worse than no field at all.
+  it('every reason it sends is a key of the exit table the CLI reads', async () => {
+    const { BOARD_EXITS } = require('../server/boardstatus.js');
+    for (const refusal of REFUSALS) {
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(BOARD_EXITS, refusal.reason),
+        `${refusal.reason} is not in BOARD_EXITS, so the CLI could not map it`
+      );
+    }
+  });
+
+  // A refused start must still write nothing — the field changed the answer, not
+  // the behaviour.
+  it('a refusal still leaves doc/backlog.md byte-identical', async () => {
+    const root = makeRepoRoot(backlogWithBlockedTask());
+    const server = await startServer(root, { BRIEFBOARD_WORKER_CMD: PRINT_CWD });
+    const before = backlogText(root);
+
+    for (const refusal of REFUSALS) await readJson(await start(server, refusal.id));
+
+    assert.strictEqual(backlogText(root), before);
   });
 });
 
@@ -493,6 +664,45 @@ describe('POST /api/task/:id/start rolls the transition back when no session sta
     assert.strictEqual(data.rolledBack, true, answerOf(data));
     assert.strictEqual(statusOf(root), 'ready');
     assert.strictEqual(fs.existsSync(worktreePath(root, 'T-0013')), false, 'nothing was prepared');
+  });
+
+  // /start reads no `elsewhere` and must not (T-0390): its card was `ready`, so a
+  // session already running on it — this board's or another's — is a task
+  // legitimately taken by an agent, and putting it back to `ready` under a live
+  // one is the state this rollback exists to prevent. /rework's card was
+  // `review`, where a live session means the dispatch had nothing to do at all.
+  //
+  // The session here is this board's own briefing one, kept alive across a
+  // transition its own card made afterwards — which is how a `ready` task comes
+  // to have a session of ours on it at all.
+  it("a start that meets a session of this board's own keeps the card, and rolls nothing back", async () => {
+    const root = makeRepoRoot(
+      backlogWithReadyTask() +
+        [
+          '## T-0015 · Major · Briefed and being talked about',
+          '- type: feature',
+          '- status: open',
+          '- created: 2026-01-01 00:00:00',
+          '- closed: —',
+          '- briefs: T-0015-01',
+          '',
+        ].join('\n')
+    );
+    const server = await startServer(root, {
+      BRIEFBOARD_WORKER_CMD: PRINT_CWD,
+      BRIEFBOARD_SESSION_CMD: LONG_SESSION,
+    });
+    const briefing = await readJson(
+      await fetch(server.baseUrl + '/api/task/T-0015/briefing', { method: 'POST' })
+    );
+    assert.strictEqual(briefing.session, 'started', answerOf(briefing));
+    setStatus(root, 'T-0015', 'ready');
+
+    const data = await readJson(await start(server, 'T-0015'));
+
+    assert.strictEqual(data.session, 'already-running', answerOf(data));
+    assert.strictEqual(data.rolledBack, undefined, "a session of our own keeps the card taken");
+    assert.strictEqual(statusOf(root, 'T-0015'), 'in_progress');
   });
 
   // The other half, and not a formality: a rollback that also fired on the happy
@@ -693,6 +903,12 @@ describe('POST /api/task/:id/answer with restart, on a task in in_progress', () 
       BRIEFBOARD_SESSION_CMD: nodeCmd("console.log('BRIEFING {id}')"),
       BRIEFBOARD_WORKER_CMD: nodeCmd("console.log('resuming {id} in ' + process.cwd())"),
     });
+    // The branch the answer is carrying the work on. It was not in this fixture
+    // before T-0393 and the test passed anyway, which was the whole defect: the
+    // dispatch created the branch itself, from HEAD, and this test's subject —
+    // which template runs and in which directory — cannot tell that apart from a
+    // session that resumed something.
+    makeBranch(root);
 
     const res = await answer(server, { text: 'The second one.', restart: true });
     const data = await readJson(res);
@@ -715,7 +931,130 @@ describe('POST /api/task/:id/answer with restart, on a task in in_progress', () 
     const data = await readJson(await answer(server, { text: 'Saved anyway.', restart: true }));
 
     assert.strictEqual(data.session, 'not-a-repo', answerOf(data));
+    // And not by the branch guard below: a git that cannot be asked at all has
+    // said nothing about any branch, so what refuses is the isolation that could
+    // not be prepared, with its own reason a moment later (T-0091). Without this
+    // the `state.git === 'ok'` half of branchIsGone() could be dropped and every
+    // project without git would be told its branch had gone missing.
+    assert.notStrictEqual(data.reason, 'no-branch', answerOf(data));
     assert.match(backlogText(root), /### Answers\nSaved anyway\./);
+  });
+
+  // ---------- the restart is a dispatch, and takes the dispatch's guard (T-0393) ----------
+  //
+  // This is the same worker dispatch /resume and /rework make, and it was the one
+  // of the three that did not carry their branch check. After the
+  // ORCHESTRATOR.md section 7 sweep — which removes the worktree and deletes the
+  // branch, in two steps — prepareWorktree() fell through to `worktree add -b
+  // <branch> <path> HEAD`, and the answer came back 200 / `started` on a worker
+  // that had begun from HEAD with none of the work it believed it was continuing.
+  //
+  // The rule the fix is written to, and the reason each test below asserts a
+  // PAIR: the answer is CONTENT and stands, the restart is an ACTION and is
+  // refused. Either half alone is passed by the wrong fix — a guard that refused
+  // the whole request would satisfy everything said here about the session and
+  // fail everything said about the card, and it would lose a person's writing to
+  // protect them from a dispatch.
+  it('with the branch gone the answer is saved, the session is refused, and the response says both', async () => {
+    const root = makeRepoRoot(backlogWithAskingWorker());
+    const server = await startServer(root, { BRIEFBOARD_WORKER_CMD: PRINT_CWD });
+    // No task/T-0013 at all: an `in_progress` card the sweep has been through,
+    // which is exactly the state its two steps leave behind.
+    assert.strictEqual(git(['branch', '--list', 'task/T-0013'], root), '');
+
+    const res = await answer(server, { text: 'The second one.', restart: true });
+    const data = await readJson(res);
+
+    // Half one, and FIRST because it is the half a wrong fix loses: the person's
+    // text is on the card. The obvious guard — refuse the request before the
+    // write, the way guardWorkerDispatch() does for the siblings — passes every
+    // assertion below about the session and fails these; asserted first, that is
+    // what this test then says out loud instead of stopping at a status code.
+    const text = backlogText(root);
+    assert.match(text, /### Answers\nThe second one\./, 'the answer the person typed is on the card');
+    assert.ok(text.includes('Which of the two schemas'), 'and the questions it answers are still there');
+    assert.strictEqual(statusOf(root), 'in_progress', 'answering is still not a transition');
+
+    // Half two: the request is a 200 because of that write, and the dispatch is
+    // refused inside it, in the class its siblings already refuse with and naming
+    // the branch it went looking for.
+    assert.strictEqual(res.status, 200, answerOf(data));
+    assert.strictEqual(data.answered, true, answerOf(data));
+    assert.strictEqual(data.session, 'no-branch', answerOf(data));
+    assert.strictEqual(data.reason, 'no-branch', answerOf(data));
+    assert.strictEqual(data.branch, 'task/T-0013', answerOf(data));
+    assert.match(data.detail, /HEAD/, 'the refusal says what starting anyway would have cost');
+
+    await sleep(300);
+    assert.strictEqual(sessionLogs(root).length, 0, 'no session was spawned');
+    assert.strictEqual(
+      fs.existsSync(worktreePath(root, 'T-0013')),
+      false,
+      'and no worktree was made from HEAD'
+    );
+  });
+
+  // The other side of the same line, and what a blanket refusal would fail: the
+  // branch is here, so the restart happens — and it happens ON the branch. HEAD
+  // is deliberately moved past it, so that "a session started" and "a session
+  // started from the right commit" are two different answers this test can tell
+  // apart; before the guard the second one was what silently went wrong.
+  it('with the branch here the restart happens, and begins on the branch rather than on HEAD', async () => {
+    const root = makeRepoRoot(backlogWithAskingWorker());
+    const server = await startServer(root, { BRIEFBOARD_WORKER_CMD: PRINT_CWD });
+    const work = git(['rev-parse', 'HEAD'], root);
+    makeBranch(root);
+    fs.writeFileSync(path.join(root, 'moved-on.txt'), 'the project went on without this task\n');
+    git(['add', '.'], root);
+    git(['commit', '-m', 'the project moved on'], root);
+    assert.notStrictEqual(git(['rev-parse', 'HEAD'], root), work, 'HEAD is past the branch');
+
+    const data = await readJson(await answer(server, { text: 'The second one.', restart: true }));
+
+    assert.strictEqual(data.answered, true, answerOf(data));
+    assert.strictEqual(data.session, 'started', answerOf(data));
+    assert.strictEqual(data.reason, undefined, 'a dispatch that happened refuses nothing');
+    const tree = worktreePath(root, 'T-0013');
+    assert.strictEqual(git(['branch', '--show-current'], tree), 'task/T-0013');
+    assert.strictEqual(git(['rev-parse', 'HEAD'], tree), work, 'on the work, not on HEAD');
+    assert.match(backlogText(root), /### Answers\nThe second one\./);
+  });
+});
+
+// The guard is on the ISOLATED dispatch and not on the endpoint (T-0393). A
+// review session restarted from an answer runs in the project directory and has
+// no branch of its own, so refusing it for a missing `task/T-NNNN` would break
+// the half of this endpoint that was never broken (T-0122).
+describe('POST /api/task/:id/answer with restart, on a task in review', () => {
+  it('the review session is not refused for a branch it never wanted', async () => {
+    const root = makeRepoRoot(
+      backlogWithReadyTask().replace('- status: ready', '- status: review') +
+        ['### Session questions', '', '- Two columns in the brief, three in the diff. Which?', ''].join('\n')
+    );
+    const server = await startServer(root, {
+      // Both configured, so "which kind" is a real choice: the worker one would
+      // have wanted a branch.
+      BRIEFBOARD_WORKER_CMD: PRINT_CWD,
+      BRIEFBOARD_ORCHESTRATOR_CMD: nodeCmd("console.log('review ran in ' + process.cwd())"),
+    });
+    assert.strictEqual(git(['branch', '--list', 'task/T-0013'], root), '', 'no branch exists at all');
+
+    const data = await readJson(
+      await fetch(server.baseUrl + '/api/task/T-0013/answer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: 'The three-column one.', restart: true }),
+      })
+    );
+
+    assert.strictEqual(data.session, 'started', answerOf(data));
+    assert.strictEqual(data.reason, undefined, answerOf(data));
+    await waitFor(() => /review ran in /.test(readSessionLogs(root)), SPAWN_WAIT_BUDGET_MS, 'the review session');
+    assert.strictEqual(
+      fs.existsSync(path.join(root, '.briefboard', 'worktrees')),
+      false,
+      'no worktree is made for a session that has no branch'
+    );
   });
 });
 
@@ -813,6 +1152,11 @@ function makeBranch(root, id = 'T-0013') {
   git(['branch', `task/${id}`], root);
 }
 
+/** The task's record in the registry the boards of a project share (T-0102). */
+function registryRecord(root, id = 'T-0013') {
+  return readSessionRegistry(root).sessions.find((r) => r.id === id) || null;
+}
+
 describe('POST /api/task/:id/rework', () => {
   /** The same fixture, with the ready task already handed back for review. */
   function backlogWithReviewTask() {
@@ -904,31 +1248,180 @@ describe('POST /api/task/:id/rework', () => {
     );
   });
 
-  // Derived from what is already written, and from nothing this card added
-  // (decision 6). The registry was the other candidate and is not durable: it
-  // belongs to one board process, which marks what it inherits as `interrupted`.
-  it('the round it is beginning is one past the verdicts already written', async () => {
+  // T-0348 overturns T-0329's decision 6 ("derived, and stored nowhere"), on
+  // purpose and with the reasoning in parser.js: a description records verdicts,
+  // not rounds, and no arithmetic over verdict headings can tell an amended
+  // verdict from a second round. So the transition is now written down by
+  // whoever performs it, and this endpoint is one of the two that perform it.
+  //
+  // The number this reports CHANGED in exactly one case, and the change is a
+  // correction: a card sent back WITHOUT a review session used to report round 1
+  // for what was already its second round of work, because the verdict it was
+  // counting had never been written. Counting the transition gets it right
+  // whether or not anyone wrote a verdict, which is the case below.
+  it('the round it is beginning counts the times the card was sent back', async () => {
     const root = makeRepoRoot();
     const server = await startServer(root, { BRIEFBOARD_WORKER_CMD: PRINT_CWD });
     await firstRound(server, root);
 
-    // A card a human sent back without a review session: no verdict, first round.
+    // A card a human sent back without a review session. It is round TWO: the
+    // first round is the one firstRound() just ran, and no verdict being written
+    // does not unmake it.
     const bare = await readJson(await rework(server));
-    assert.strictEqual(bare.round, 1, answerOf(bare));
+    assert.strictEqual(bare.round, 2, answerOf(bare));
 
     await sessionEnded(server);
     setStatus(root, 'T-0013', 'review');
     cliOk(root, ['note', 'T-0013', '--section', 'Review verdict', '--text', 'REWORK.']);
     const second = await readJson(await rework(server));
-    assert.strictEqual(second.round, 2, answerOf(second));
+    assert.strictEqual(second.round, 3, answerOf(second));
 
     await sessionEnded(server);
     setStatus(root, 'T-0013', 'review');
     cliOk(root, ['note', 'T-0013', '--section', 'Review verdict', '--text', 'REWORK again.']);
     const third = await readJson(await rework(server));
-    assert.strictEqual(third.round, 3, answerOf(third));
-    // Derived means derived: nothing about a round reaches the file.
-    assert.doesNotMatch(backlogText(root), /^- round:/m);
+    assert.strictEqual(third.round, 4, answerOf(third));
+
+    // And it IS in the file now — that is the whole change. The count, not a
+    // round number: `reworked: 3` is three times sent back, round four.
+    assert.match(backlogText(root), /^- reworked: 3$/m);
+  });
+
+  // T-0348, the case the card was filed for. A reviewer who amends a verdict in
+  // place — a correction of record, a held-over test result — writes a second
+  // `### Review verdict` heading without the card ever going back to a worker.
+  // Counting headings called that a second round. The record does not.
+  it('a verdict amended in place is not a round: the count comes from the transitions', async () => {
+    const root = makeRepoRoot();
+    const server = await startServer(root, { BRIEFBOARD_WORKER_CMD: PRINT_CWD });
+    await firstRound(server, root);
+    cliOk(root, ['note', 'T-0013', '--section', 'Review verdict', '--text', 'ACCEPT: this is fine.']);
+    // The amendment, under a second heading of the same name, with no rework.
+    cliOk(root, ['note', 'T-0013', '--section', 'Review verdict', '--text', 'Correction: already merged.']);
+
+    const text = backlogText(root);
+    assert.strictEqual(
+      text.split('\n').filter((line) => line.trim() === '### Review verdict').length,
+      2,
+      'the fixture must really carry two verdict headings, or this proves nothing'
+    );
+
+    // Sent back once, after both headings were written. Counting headings would
+    // make this round 3; it is round 2, because the card was sent back once.
+    const data = await readJson(await rework(server));
+    assert.strictEqual(data.round, 2, answerOf(data));
+    assert.match(backlogText(root), /^- reworked: 1$/m);
+  });
+
+  // A dispatch that started no session did not happen, and the round must not
+  // stay behind on the card: the status is rolled back, and so is the count
+  // (T-0348). Without this the over-count comes back from a new direction.
+  //
+  // The card here has ALREADY been sent back twice, which is the half the
+  // suite's byte-identical assertion cannot reach: that one covers a card with
+  // no line at all, this one covers a count that must come back to 2 rather than
+  // to nothing.
+  it('a dispatch that starts no session gives the round back with the status', async () => {
+    const root = makeRepoRoot(
+      backlogWithReviewTask().replace('- briefs: T-0013-01', '- briefs: T-0013-01\n- reworked: 2')
+    );
+    const server = await startServer(root, {
+      BRIEFBOARD_WORKER_CMD: PRINT_CWD,
+      BRIEFBOARD_SETUP_CMD: SETUP_FAILS_ON_DEMAND,
+    });
+    makeBranch(root);
+    fs.writeFileSync(path.join(root, 'fail-setup'), '1');
+    assert.match(backlogText(root), /^- reworked: 2$/m, 'the fixture really carries the count');
+
+    const data = await readJson(await rework(server));
+
+    assert.strictEqual(data.session, 'setup-failed', answerOf(data));
+    assert.strictEqual(data.rolledBack, true, answerOf(data));
+    assert.strictEqual(statusOf(root), 'review', 'the card is back where it came from');
+    assert.match(
+      backlogText(root),
+      /^- reworked: 2$/m,
+      'and it kept the two rounds it did go through, without the one it did not'
+    );
+  });
+
+  // ---------- a dispatch refused by a session on ANOTHER board (T-0390) ----------
+  //
+  // Two boards on one project is a state this product supports on purpose
+  // (T-0102), and it is the one the refusal before the write cannot see:
+  // guardWorkerDispatch() asks sessionRunner.get(), which reads memory, and
+  // restore() deliberately skips another live board's records. So this rework
+  // gets past the guard, writes `in_progress` and stamps a round, and only then
+  // is refused — on the registry FILE, which is where the other board's session
+  // is.
+  //
+  // The other board's session here is the REVIEW one, which is the case that
+  // makes the over-count worse than arithmetic: it appends its verdict to the
+  // card, and until this was fixed it appended it to a card that had left review.
+  it('a rework refused because another board holds the session gives the round back with the status', async () => {
+    const root = makeRepoRoot(
+      backlogWithReviewTask().replace('- briefs: T-0013-01', '- briefs: T-0013-01\n- reworked: 2')
+    );
+    makeBranch(root);
+    const ours = await startServer(root, { BRIEFBOARD_WORKER_CMD: PRINT_CWD });
+    const theirs = await startServer(root, { BRIEFBOARD_REVIEW_CMD: LONG_SESSION });
+
+    const review = await readJson(
+      await fetch(theirs.baseUrl + '/api/task/T-0013/review', { method: 'POST' })
+    );
+    assert.strictEqual(review.session, 'started', answerOf(review));
+    // The fixture is the other board's own record, not a description of one: if
+    // this is not running, or not theirs, the test below proves nothing.
+    const record = registryRecord(root);
+    assert.strictEqual(record && record.status, 'running', JSON.stringify(record));
+    assert.strictEqual(record.board, theirs.proc.pid, JSON.stringify(record));
+    assert.notStrictEqual(record.board, ours.proc.pid, 'the record must belong to the OTHER board');
+    assert.strictEqual(
+      (await readJson(await fetch(ours.baseUrl + '/api/sessions'))).sessions.filter(
+        (session) => session.id === 'T-0013'
+      ).length,
+      0,
+      'and our board must not see it — that is why the guard lets this dispatch through'
+    );
+    assert.match(backlogText(root), /^- reworked: 2$/m, 'the fixture really carries the count');
+    const before = backlogText(root);
+
+    const data = await readJson(await rework(ours));
+
+    assert.strictEqual(data.session, 'already-running', answerOf(data));
+    assert.strictEqual(data.rolledBack, true, answerOf(data));
+    assert.strictEqual(data.status, 'review', answerOf(data));
+    assert.strictEqual(statusOf(root), 'review', 'the card never left review');
+    assert.strictEqual(
+      backlogText(root),
+      before,
+      'a round nothing was dispatched for is not a round: the file is as it was'
+    );
+    assert.match(backlogText(root), /^- reworked: 2$/m, 'the two rounds it did go through are kept');
+    // The other board's session is untouched by our refusal, and no worktree of
+    // ours was prepared for a dispatch that never happened.
+    assert.strictEqual(registryRecord(root).board, theirs.proc.pid, 'their session is still theirs');
+    assert.strictEqual(registryRecord(root).status, 'running');
+  });
+
+  // The other half of the rule, and the one that fails if the rollback is made
+  // unconditional: a refusal from THIS board keeps the card taken. `disabled` is
+  // that case on the rework path — no worker command is configured, so the drop
+  // is a person taking the task by hand, which is the board's other supported
+  // way of working (KEEPS_THE_TASK_TAKEN). The round it counted is the round that
+  // person is about to work, so it stays counted too.
+  it('a rework this board has no worker command for keeps the card, and the round with it', async () => {
+    const root = makeRepoRoot(backlogWithReviewTask());
+    const server = await startServer(root, {});
+    makeBranch(root);
+
+    const data = await readJson(await rework(server));
+
+    assert.strictEqual(data.session, 'disabled', answerOf(data));
+    assert.strictEqual(data.rolledBack, undefined, 'nothing is undone: the task is taken by hand');
+    assert.strictEqual(data.status, 'in_progress', answerOf(data));
+    assert.strictEqual(statusOf(root), 'in_progress');
+    assert.match(backlogText(root), /^- reworked: 1$/m, 'the round the person is about to work');
   });
 
   // ---------- the branch is the thing that must exist ----------
@@ -1267,6 +1760,38 @@ describe('POST /api/task/:id/resume', () => {
     assert.strictEqual(statusOf(root), 'in_progress');
     assert.strictEqual(backlogText(root), before);
     assert.strictEqual((await sessionOf(server)).pid, live.pid, 'and the live session is still the one');
+  });
+
+  // The same fact from the other side of the registry, and the one /rework had to
+  // change for (T-0390): the session belongs to ANOTHER board, so this board's
+  // guard cannot see it and the refusal comes from the dispatch instead of from
+  // the guard. /resume is unaffected by that distinction and must stay so — it
+  // writes no status, so there is nothing for a rollback to undo, and the answer
+  // is the whole of what this call changes.
+  it("a live session on ANOTHER board refuses a resume too, and still writes nothing", async () => {
+    const root = makeRepoRoot();
+    const theirs = await startServer(root, { BRIEFBOARD_WORKER_CMD: LONG_SESSION });
+    const ours = await startServer(root, { BRIEFBOARD_WORKER_CMD: PRINT_CWD });
+    // Their board's own dispatch, so the card is `in_progress` because a worker
+    // really is on it — and the record is a session they spawned, not a line
+    // written into the file by this test.
+    const started = await readJson(await start(theirs));
+    assert.strictEqual(started.session, 'started', answerOf(started));
+    const record = registryRecord(root);
+    assert.strictEqual(record && record.status, 'running', JSON.stringify(record));
+    assert.strictEqual(record.board, theirs.proc.pid, 'the session belongs to the other board');
+    assert.strictEqual(await sessionOf(ours), null, 'and this board cannot see it');
+    const before = backlogText(root);
+
+    const res = await resume(ours);
+    const data = await readJson(res);
+
+    assert.strictEqual(res.status, 200, answerOf(data));
+    assert.strictEqual(data.session, 'already-running', answerOf(data));
+    assert.strictEqual(data.rolledBack, undefined, 'a resume writes nothing, so it undoes nothing');
+    assert.strictEqual(data.status, 'in_progress', answerOf(data));
+    assert.strictEqual(backlogText(root), before, 'and the card is exactly where it was');
+    assert.strictEqual(registryRecord(root).pid, record.pid, 'their session is untouched by ours');
   });
 
   it('a card in ready, in review or closed is refused with the wrong-status code', async () => {

@@ -59,6 +59,44 @@ function loadThemeScript() {
 
 // ---------- fake DOM ----------
 
+// Where FakeElement reports innerHTML assignments while recordInnerHtml() is
+// running, and null the rest of the time. Module-level because the elements
+// under test are created inside the vm and there is no other seam that sees all
+// of them; the helper below is the only writer.
+let htmlLog = null;
+
+/**
+ * Every innerHTML assignment `fn` causes, in order, as
+ * `{ tag, className, html }`. For a guard that has to assert about markup the
+ * client produced rather than about the calls a test remembered to make.
+ * Restores the previous recorder, so nesting is safe and a throwing `fn`
+ * does not leave recording on.
+ */
+function recordInnerHtml(fn) {
+  const previous = htmlLog;
+  const log = [];
+  htmlLog = log;
+  try {
+    fn();
+  } finally {
+    htmlLog = previous;
+  }
+  return log;
+}
+
+/** The same, for a `fn` that returns a promise. */
+async function recordInnerHtmlAsync(fn) {
+  const previous = htmlLog;
+  const log = [];
+  htmlLog = log;
+  try {
+    await fn();
+  } finally {
+    htmlLog = previous;
+  }
+  return log;
+}
+
 class ClassList {
   constructor() {
     this._set = new Set();
@@ -110,7 +148,7 @@ class FakeElement {
     this._listeners = Object.create(null);
     this._selectorCache = new Map();
     this.textContent = '';
-    this.innerHTML = '';
+    this._innerHTML = '';
     this.value = '';
     this.title = '';
     this.href = '';
@@ -133,6 +171,17 @@ class FakeElement {
   }
   set className(v) {
     this.classList.set(v);
+  }
+  // An accessor rather than a plain field so that recordInnerHtml() can see
+  // EVERY assignment the client makes, including the ones in code paths a test
+  // did not know it was driving (T-0387). Nothing is parsed: the string is what
+  // the browser would parse, and that is exactly what the guard asserts about.
+  get innerHTML() {
+    return this._innerHTML;
+  }
+  set innerHTML(v) {
+    this._innerHTML = String(v == null ? '' : v);
+    if (htmlLog) htmlLog.push({ tag: this.tagName, className: this.className, html: this._innerHTML });
   }
   setAttribute(k, v) {
     this._attrs[k] = String(v);
@@ -412,6 +461,8 @@ module.exports = {
   createSandbox,
   createDocument,
   runInSandbox,
+  recordInnerHtml,
+  recordInnerHtmlAsync,
   FakeElement,
   ClassList,
 };

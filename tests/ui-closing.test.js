@@ -16,6 +16,10 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { loadUiScript, createSandbox, runInSandbox } = require('./helpers/ui-harness.js');
+// The rule the page quotes and cannot import: server/closing.js is CommonJS and
+// the page is a browser document, but this file is Node and can hold the copy
+// against the original (T-0401, the last section below).
+const { mergeCheck } = require('../server/closing.js');
 
 const UI_SRC = loadUiScript();
 
@@ -318,6 +322,78 @@ describe('accepting and cleaning up from the card', () => {
     );
   });
 
+  // T-0317. `timeout` is what removeWorktree() answers when a git call in either
+  // phase never came back (T-0312, T-0316). The map had no key for it, so the
+  // card fell back to "Failed to remove the worktree" — git refusing — and the
+  // detail, the only text that names WHICH call is outstanding, was dropped.
+  // What is asserted here is the alert the person reads, not the JSON.
+  const TIMED_OUT = {
+    error: 'git did not answer',
+    reason: 'timeout',
+    detail: 'git worktree did not answer in 20000ms',
+  };
+
+  it('a removal that git never answered is not reported as a refusal (T-0317)', async () => {
+    const sandbox = dialog({
+      state: MERGED,
+      cfg: { removeStatus: 409, removeBody: TIMED_OUT },
+    });
+    await flush();
+    await sandbox.click('remove');
+    await flush();
+    const said = sandbox.alertCalls.join('|');
+    assert.ok(said.includes('git did not answer'), said);
+    assert.ok(
+      !said.includes('Failed to remove the worktree'),
+      `git said nothing; the card must not report a refusal: ${said}`
+    );
+  });
+
+  it('and names the git call that is still outstanding (T-0317)', async () => {
+    const sandbox = dialog({
+      state: MERGED,
+      cfg: { removeStatus: 409, removeBody: TIMED_OUT },
+    });
+    await flush();
+    await sandbox.click('remove');
+    await flush();
+    const said = sandbox.alertCalls.join('|');
+    assert.ok(said.includes('git worktree did not answer in 20000ms'), said);
+  });
+
+  it('the same refusal reads in the language the board is in (T-0317)', async () => {
+    const sandbox = dialog({
+      state: MERGED,
+      lang: 'ru',
+      cfg: { removeStatus: 409, removeBody: TIMED_OUT },
+    });
+    await flush();
+    await sandbox.click('remove');
+    await flush();
+    const said = sandbox.alertCalls.join('|');
+    assert.ok(said.includes('git не ответил'), said);
+    // The detail is git's own wording and is not translated — it names a call.
+    assert.ok(said.includes('git worktree did not answer in 20000ms'), said);
+  });
+
+  // Every other reason's detail is a branch name or a path the block already
+  // shows, so it stays out of the alert: this is the one that adds something.
+  it('a refusal that is not a timeout is unchanged by that (T-0317)', async () => {
+    const sandbox = dialog({
+      state: MERGED,
+      cfg: {
+        removeStatus: 409,
+        removeBody: { error: 'no', reason: 'dirty', detail: 'C:\\proj\\.briefboard\\worktrees\\T-0001' },
+      },
+    });
+    await flush();
+    await sandbox.click('remove');
+    await flush();
+    const said = sandbox.alertCalls.join('|');
+    assert.ok(said.includes('uncommitted changes'), said);
+    assert.ok(!said.includes('.briefboard'), said);
+  });
+
   it('a disabled action does nothing when it is clicked anyway', async () => {
     const sandbox = dialog({ state: UNMERGED });
     await flush();
@@ -384,7 +460,9 @@ describe('the board never names the user\'s test command', () => {
       sandbox,
       `(function () {
         var keys = ['closing_title', 'closing_state_unmerged', 'closing_accept', 'closing_remove',
-          'closing_accept_confirm', 'closing_remove_confirm', 'closing_why_dirty', 'closing_note',
+          'closing_accept_confirm', 'closing_accept_confirm_unchecked', 'closing_remove_confirm',
+          'closing_why_dirty', 'closing_why_check_failed', 'closing_state_check_failed',
+          'closing_note',
           'closing_recheck', 'closing_merge_hint'];
         var out = {};
         ['en', 'ru', 'ja'].forEach(function (l) {
@@ -539,6 +617,46 @@ describe('the rework action on a card in review', () => {
     }
   });
 
+  // T-0390. The same `rolledBack: true`, and a different thing to say: the card
+  // came back because a session on ANOTHER board holds it, so nothing was
+  // dispatched from here and there is no log of this board's to send anyone to.
+  // rework_rolled_back would have pointed at one, under a sentence promising that
+  // nothing is running on the card while something is.
+  it('a rollback caused by another board says that, and points at no log of ours', async () => {
+    for (const [language, expected] of [
+      ['en', /already running on T-0001 on ANOTHER board/],
+      ['ru', /уже работает сессия агента на ДРУГОЙ доске/],
+      ['ja', /別のボードのエージェントセッションがすでに実行中です/],
+    ]) {
+      const sandbox = dialog({
+        lang: language,
+        state: MERGED,
+        cfg: {
+          reworkBody: {
+            ok: true,
+            id: 'T-0001',
+            status: 'review',
+            session: 'already-running',
+            rolledBack: true,
+          },
+        },
+      });
+      await flush();
+      await sandbox.click('rework');
+      await flush();
+      assert.strictEqual(sandbox.alertCalls.length, 1, language);
+      assert.match(sandbox.alertCalls[0], expected);
+      assert.match(sandbox.alertCalls[0], /Review/, `${language}: where the card is now`);
+      // The half that fails if the branch is dropped and the old message reused:
+      // it names a session log this board never wrote.
+      assert.doesNotMatch(
+        sandbox.alertCalls[0],
+        /(session log|логе сессии|セッションログ)/,
+        `${language}: no log of ours to read`
+      );
+    }
+  });
+
   it('a dispatch that reached a session says nothing', async () => {
     const sandbox = dialog({
       state: MERGED,
@@ -558,7 +676,7 @@ describe('the rework action on a card in review', () => {
       `(function () {
         var keys = ['closing_rework', 'closing_rework_confirm', 'closing_rework_confirm_no_session',
           'closing_rework_failed', 'closing_rework_refused', 'rework_rolled_back',
-          'closing_why_no_branch', 'closing_why_running'];
+          'rework_taken_elsewhere', 'closing_why_no_branch', 'closing_why_running'];
         var out = {};
         ['en', 'ru', 'ja'].forEach(function (l) {
           lang = l;
@@ -578,3 +696,297 @@ describe('the rework action on a card in review', () => {
   });
 });
 
+// ---------- the button says what the server says (T-0401) ----------
+//
+// `acceptBlocker()` blocked on one thing — a branch HEAD does not have — and
+// returned "nothing blocks this" for everything else, so every state where git
+// could NOT be asked was where the button was offered. Since T-0389 the server
+// refuses two of those, and the click ended in a confirm about a terminal act
+// that could not happen, then an alert.
+//
+// The rule is `mergeCheck()` in server/closing.js. The page cannot import it, so
+// it carries a copy — and a copy is only worth what holds it to the original,
+// which is what the first test below is.
+
+/**
+ * One state per branch of `mergeCheck()`, plus a failure class neither side has
+ * heard of. Written out here rather than produced by `inspect()`: it is
+ * tests/merge-check.test.js that runs a real git and proves these are the shapes
+ * it reaches. What is asserted here is that two implementations answer the same
+ * over the same input — which is not something an input can arrange by itself.
+ */
+const GIT_STATES = {
+  'a merged branch': MERGED,
+  'a branch HEAD does not have': UNMERGED,
+  'no branch at all': { git: 'ok', head: 'main', branch: null, branches: [], merged: null },
+  'two branches for one task': {
+    ...MERGED,
+    branch: null,
+    merged: null,
+    branches: ['task/T-0001', 'task/T-0001-v2'],
+  },
+  'no git on the machine': { git: 'no-git', branch: null, branches: [], merged: null },
+  'a project that is not a working tree': { git: 'not-a-repo', branch: null, branches: [], merged: null },
+  'a git call that never came back': {
+    git: 'timeout',
+    branch: null,
+    branches: [],
+    merged: null,
+    detail: 'git for-each-ref did not answer in 14000ms',
+  },
+  'a merge question git left unanswered': { ...MERGED, merged: null },
+  'a failure class nobody here has heard of': {
+    git: 'gone-strange',
+    branch: null,
+    branches: [],
+    merged: null,
+  },
+};
+
+/**
+ * The reason painted beside ONE action, and not beside another. The block puts
+ * every refusal in the same `closing-why` class, so a test that searches the
+ * whole markup for a phrase is answered by whichever action happens to carry it
+ * — `removeBlocker()` says "not merged" for a state the accept refuses under a
+ * different name, and that is the assertion passing for the wrong reason.
+ */
+function whyFor(html, action) {
+  const m = new RegExp(`data-closing-${action}[^>]*>[^<]*</button><span class="closing-why">([^<]*)<`).exec(
+    html
+  );
+  return m ? m[1] : null;
+}
+
+/** What the real page's `acceptBlocker()` answers for each of those states. */
+function blockersFor(states) {
+  const sandbox = createSandbox({});
+  const raw = runInSandbox(
+    UI_SRC,
+    sandbox,
+    `(function () {
+      var states = ${JSON.stringify(states)};
+      var out = {};
+      Object.keys(states).forEach(function (k) { out[k] = acceptBlocker(states[k]); });
+      return out;
+    })()`
+  );
+  return JSON.parse(JSON.stringify(raw));
+}
+
+describe('the accept is offered exactly where the server accepts (T-0401)', () => {
+  it('answers what server/closing.js answers, state by state and refusal by refusal', () => {
+    const blockers = blockersFor(GIT_STATES);
+    for (const [name, state] of Object.entries(GIT_STATES)) {
+      const server = mergeCheck(state);
+      const expected = server.accept ? null : server.reason;
+      assert.strictEqual(
+        blockers[name],
+        expected,
+        `${name}: the page says ${JSON.stringify(blockers[name])}, the server ${JSON.stringify(server)}`
+      );
+    }
+  });
+
+  it('goes on offering it where the project simply has no git', async () => {
+    for (const git of ['no-git', 'not-a-repo']) {
+      const sandbox = dialog({ state: { git, branch: null, branches: [], merged: null } });
+      await flush();
+      const view = sandbox.probe();
+      // A briefboard project without git is legitimate and `done` must stay
+      // reachable there; the server records the verdict, so the board offers it.
+      assert.ok(/data-closing-accept(?! disabled)/.test(view.html), `${git}: ${view.html}`);
+    }
+  });
+
+  it('refuses to offer it when the git call never came back, in words of its own', async () => {
+    const sandbox = dialog({ state: GIT_STATES['a git call that never came back'] });
+    await flush();
+    const view = sandbox.probe();
+    assert.ok(/data-closing-accept disabled/.test(view.html), view.html);
+    // Never the other refusal's words: told the branch is not merged, a person
+    // would go looking for one to merge, and nobody managed to ask (PROTOCOL §3.6).
+    assert.strictEqual(whyFor(view.html, 'accept'), 'git did not answer', view.html);
+  });
+
+  it('refuses when git answered and the merge question did not, and does not call that unmerged', async () => {
+    const sandbox = dialog({ state: GIT_STATES['a merge question git left unanswered'] });
+    await flush();
+    const view = sandbox.probe();
+    assert.ok(/data-closing-accept disabled/.test(view.html), view.html);
+    // Its own words: not the unmerged branch's, and not the timeout's — nothing
+    // timed out here. The line above the buttons and the removal beside them now
+    // say the same (T-0425); the section at the end of this file holds them to it.
+    assert.strictEqual(
+      whyFor(view.html, 'accept'),
+      'git answered, and said nothing about the merge',
+      view.html
+    );
+  });
+
+  it('refuses for a class this page has never heard of, and still says something', async () => {
+    const sandbox = dialog({ state: GIT_STATES['a failure class nobody here has heard of'] });
+    await flush();
+    const view = sandbox.probe();
+    // The safe default: a server that learns a fourth way to refuse does not
+    // silently start offering the button on a page nobody has updated yet.
+    assert.ok(/data-closing-accept disabled/.test(view.html), view.html);
+    // And a disabled control that stays silent is what T-0121 and T-0144 ruled
+    // out, so the fallback wording is there too.
+    const why = whyFor(view.html, 'accept');
+    assert.ok(why && why.trim(), view.html);
+  });
+});
+
+describe('the confirm names the check the acceptance will not carry (T-0401)', () => {
+  const lastConfirm = (sandbox) => sandbox.confirmCalls[sandbox.confirmCalls.length - 1];
+
+  it('says nothing extra when git verified the merge', async () => {
+    const sandbox = dialog({ state: MERGED });
+    await flush();
+    sandbox.confirmReturn = false;
+    await sandbox.click('accept');
+    assert.ok(lastConfirm(sandbox).includes('final'), lastConfirm(sandbox));
+    assert.ok(!lastConfirm(sandbox).includes('no merge check'), lastConfirm(sandbox));
+  });
+
+  it('says so for every acceptance that verified nothing', async () => {
+    const names = [
+      'no git on the machine',
+      'a project that is not a working tree',
+      'no branch at all',
+      'two branches for one task',
+    ];
+    for (const name of names) {
+      const sandbox = dialog({ state: GIT_STATES[name] });
+      await flush();
+      sandbox.confirmReturn = false;
+      await sandbox.click('accept');
+      const asked = lastConfirm(sandbox);
+      assert.ok(asked.includes('carries no merge check'), `${name}: ${asked}`);
+      // And it is still the warning it always carried: `done` has no way back.
+      assert.ok(asked.includes('final'), `${name}: ${asked}`);
+      assert.ok(
+        !sandbox.fetch.calls.some((c) => /\/done$/.test(c.url)),
+        `${name}: a refused confirmation posts nothing`
+      );
+    }
+  });
+});
+
+// ---------- the line above the buttons says what the buttons say (T-0425) ----------
+//
+// `closingStateLine()` answered the merge question for itself, so `merged: null`
+// with git `ok` — the state T-0389 named `check-failed` — was painted "the branch
+// is not merged" directly above an Accept button that, since T-0401, refuses it
+// under a different name. Two answers on one card, and the line is the one a
+// person reads first.
+
+/** What the real page's `closingStateLine()` answers for each of those states. */
+function stateLinesFor(states) {
+  const sandbox = createSandbox({});
+  const raw = runInSandbox(
+    UI_SRC,
+    sandbox,
+    `(function () {
+      var states = ${JSON.stringify(states)};
+      var out = {};
+      Object.keys(states).forEach(function (k) { out[k] = closingStateLine(states[k]); });
+      return out;
+    })()`
+  );
+  return JSON.parse(JSON.stringify(raw));
+}
+
+/** The rendered state line, which is one div and not the whole block. */
+function stateLineText(html) {
+  const m = /<div class="closing-state [^"]*">([^<]*)</.exec(html);
+  return m ? m[1] : null;
+}
+
+describe('the state line reads the same verdict as the button (T-0425)', () => {
+  it('calls a branch merged, or unmerged, exactly where server/closing.js does', () => {
+    const lines = stateLinesFor(GIT_STATES);
+    for (const [name, state] of Object.entries(GIT_STATES)) {
+      const server = mergeCheck(state);
+      // Held against the rule itself and not against the table that words it: a
+      // `mergeCheck()` that stops answering `not-merged` for some state has to
+      // take the line with it, which is the point of the line no longer deciding.
+      assert.strictEqual(
+        lines[name].key === 'closing_state_merged',
+        server.accept === true && server.check === 'merged',
+        `${name}: the line says ${lines[name].key}, the server ${JSON.stringify(server)}`
+      );
+      assert.strictEqual(
+        lines[name].key === 'closing_state_unmerged',
+        server.accept === false && server.reason === 'not-merged',
+        `${name}: the line says ${lines[name].key}, the server ${JSON.stringify(server)}`
+      );
+      // And the state this card is about, held the same way round: the wording
+      // T-0389 gave a merge question that got no answer belongs to exactly the
+      // states the server refuses under that name, and to no other.
+      assert.strictEqual(
+        lines[name].key === 'closing_state_check_failed',
+        server.accept === false && server.reason === 'check-failed',
+        `${name}: the line says ${lines[name].key}, the server ${JSON.stringify(server)}`
+      );
+    }
+  });
+
+  it('a merge question git left unanswered: the line and the accept say the same thing', async () => {
+    const sandbox = dialog({ state: GIT_STATES['a merge question git left unanswered'] });
+    await flush();
+    const view = sandbox.probe();
+    const line = stateLineText(view.html);
+    assert.ok(line && line.trim(), view.html);
+    // The half that fails on the old wording: told the branch is not merged, a
+    // person goes looking for one to merge, and nobody managed to ask (PROTOCOL §3.6).
+    assert.ok(!/not merged/.test(line), `the state line still calls it unmerged: ${line}`);
+    assert.match(line, /said nothing about whether the branch is merged into main/);
+    assert.strictEqual(
+      whyFor(view.html, 'accept'),
+      'git answered, and said nothing about the merge',
+      view.html
+    );
+    // Nor is a command offered to merge it: that hint is `merged === false`'s.
+    assert.ok(!view.html.includes('data-closing-command'), view.html);
+  });
+
+  it('still blocks the removal there, without claiming a merge was checked', async () => {
+    const sandbox = dialog({ state: GIT_STATES['a merge question git left unanswered'] });
+    await flush();
+    const view = sandbox.probe();
+    // Deleting a worktree has no undo, so every doubt blocks it (T-0099). That
+    // is behaviour and it stays; what changed is what it tells the person.
+    assert.ok(/data-closing-remove disabled/.test(view.html), view.html);
+    assert.strictEqual(
+      whyFor(view.html, 'remove'),
+      'git answered, and said nothing about the merge',
+      view.html
+    );
+  });
+
+  it('goes on calling a branch HEAD does not have unmerged, with its command', async () => {
+    const sandbox = dialog({ state: UNMERGED });
+    await flush();
+    const view = sandbox.probe();
+    // The state the new wording must not swallow: here there really is a branch
+    // to merge, and the line, the reason and the command all say so.
+    assert.strictEqual(stateLineText(view.html), '⟳ the branch is not merged into main');
+    assert.strictEqual(whyFor(view.html, 'accept'), 'the branch is not merged', view.html);
+    assert.strictEqual(whyFor(view.html, 'remove'), 'the branch is not merged', view.html);
+    assert.strictEqual(view.command, 'git merge --no-ff task/T-0001');
+  });
+
+  it("says it in the reader's language, not in English", async () => {
+    for (const [language, expected] of [
+      ['ru', /влита ли ветка в main/],
+      ['ja', /マージされているか/],
+    ]) {
+      const sandbox = dialog({ state: GIT_STATES['a merge question git left unanswered'], lang: language });
+      await flush();
+      const line = stateLineText(sandbox.probe().html);
+      assert.match(line, expected, language);
+      assert.ok(!/said nothing about whether/.test(line), `${language} borrows English: ${line}`);
+    }
+  });
+});

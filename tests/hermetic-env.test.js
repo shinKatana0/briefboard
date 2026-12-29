@@ -18,7 +18,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 
-const { PRODUCT_ENV_VARS } = require('./helpers/env.js');
+const { PRODUCT_ENV_VARS, REDIRECTED_ENV_VARS } = require('./helpers/env.js');
 const { tempDir } = require('./helpers/tmp.js');
 
 const REPO_ROOT = path.join(__dirname, '..');
@@ -30,7 +30,16 @@ const POLLUTED = {
   AGENTBOARD_HOST: '10.0.0.1',
   AGENTBOARD_ROOT: os.tmpdir(),
   BRIEFBOARD_ALLOWED_HOSTS: 'a-board-that-is-not-this-one.example',
+  // The registry of a machine that is not this one: unset, this is the real
+  // home of whoever runs the suite, which is why the neutraliser redirects it
+  // instead of deleting it (T-0375).
+  BRIEFBOARD_HOME: path.join(os.tmpdir(), 'a-briefboard-home-that-is-not-this-one'),
   BRIEFBOARD_LOCK_TIMEOUT_MS: '2500',
+  // A model server that is not this one, and deliberately not 11434: nothing in
+  // this suite may dial the port a real Ollama listens on (T-0347).
+  BRIEFBOARD_MODEL_NAME: 'a-model-from-the-machine',
+  BRIEFBOARD_MODEL_TIMEOUT_MS: '999',
+  BRIEFBOARD_MODEL_URL: 'http://a-model-server-that-is-not-this-one.invalid/v1',
   BRIEFBOARD_NAME: 'a board that is not this one',
   BRIEFBOARD_ORCHESTRATOR_CMD: 'node -e "0"',
   BRIEFBOARD_PROFILES: 'inherited=--from-the-machine',
@@ -38,7 +47,11 @@ const POLLUTED = {
   BRIEFBOARD_SESSION_CMD: 'node -e "0"',
   BRIEFBOARD_SESSION_MAX: '9',
   BRIEFBOARD_SETUP_CMD: 'node -e "0"',
+  BRIEFBOARD_STORAGE_ALERTS: 'not a trusted alert configuration',
+  BRIEFBOARD_STORAGE_ROOTS: 'not a trusted storage configuration',
   BRIEFBOARD_SILENCE_MS: '7',
+  BRIEFBOARD_TEST_LOCK_MS: '11',
+  BRIEFBOARD_TEST_LOCK_NOTICE_MS: '13',
   BRIEFBOARD_TEST_TIMEOUT_MS: '1234',
   BRIEFBOARD_TOKENS_MODE: 'last',
   BRIEFBOARD_TOKENS_RE: 'inherited',
@@ -80,7 +93,7 @@ function leakFixture({ neutralise }) {
 ${neutralise ? `require(${q(NEUTRALISER)});\n` : ''}const { it } = require('node:test');
 const assert = require('node:assert/strict');
 const { spawnSync } = require('node:child_process');
-const NAMES = ${q(PRODUCT_ENV_VARS)};
+const NAMES = ${q(PRODUCT_ENV_VARS.filter((n) => !(n in REDIRECTED_ENV_VARS)))};
 
 it('this process sees no product variable', () => {
   assert.deepStrictEqual(NAMES.filter((n) => process.env[n] !== undefined), []);
@@ -126,6 +139,34 @@ it('parser.js uses the budget this file set, not the inherited one', () => {
 `;
 }
 
+// T-0375: BRIEFBOARD_HOME is the one product variable the neutraliser must NOT
+// simply delete. Deleted, it falls back to `~/.briefboard` - the real home of
+// whoever runs the suite - and every board a test starts would file its registry
+// entry there, with the ones a test kills hard staying for good. The fixture
+// asks server/trace.js itself where it would write, so what is asserted is the
+// path the product computes and not a copy of the rule.
+const TRACE = path.join(REPO_ROOT, 'server', 'trace.js');
+
+function homeFixture({ neutralise }) {
+  return `'use strict';
+${neutralise ? `require(${q(NEUTRALISER)});
+` : ''}const { it } = require('node:test');
+const assert = require('node:assert/strict');
+const os = require('node:os');
+const path = require('node:path');
+const { boardsDir } = require(${q(TRACE)});
+
+it('the registry is not the machine own, and not the polluted one either', () => {
+  const dir = boardsDir();
+  assert.ok(
+    !dir.startsWith(path.join(os.homedir(), '.briefboard')),
+    'a board started here would file itself in the real home: ' + dir
+  );
+  assert.ok(!dir.includes('a-briefboard-home-that-is-not-this-one'), 'the inherited value was used: ' + dir);
+});
+`;
+}
+
 describe('the suite brings its own environment (T-0119)', () => {
   it('a test file run under the board\'s environment sees none of it', () => {
     const { status, out } = runFixture(leakFixture({ neutralise: true }));
@@ -155,6 +196,34 @@ describe('the suite brings its own environment (T-0119)', () => {
     assert.match(out, /the budget came from the environment/);
   });
 
+  it('the board registry of a test is never the machine own (T-0375)', () => {
+    const { status, out } = runFixture(homeFixture({ neutralise: true }));
+    assert.strictEqual(status, 0, out);
+  });
+
+  it('and without the neutraliser the very same fixture fails', () => {
+    const { status, out } = runFixture(homeFixture({ neutralise: false }));
+    assert.notStrictEqual(status, 0, 'the check has no teeth: an inherited BRIEFBOARD_HOME passed it');
+    assert.match(out, /the inherited value was used/);
+  });
+
+  it('preserves the executable search path for tools and their children', () => {
+    const marker = tmpDir('briefboard-path-');
+    const { status, out } = runFixture(`
+      const assert = require('node:assert/strict');
+      const { spawnSync } = require('node:child_process');
+      process.env.PATH = ${q(marker)};
+      require(${q(NEUTRALISER)});
+      assert.strictEqual(process.env.PATH, ${q(marker)});
+      const child = spawnSync(process.execPath, ['-p', 'process.env.PATH'], {
+        encoding: 'utf8', timeout: 60000,
+      });
+      assert.strictEqual(child.status, 0, child.stderr);
+      assert.strictEqual(child.stdout.trim(), ${q(marker)});
+    `);
+    assert.strictEqual(status, 0, out);
+  });
+
   it('knows every variable the product reads', () => {
     const files = [];
     for (const dir of ['server', 'tools', 'bin']) {
@@ -169,7 +238,14 @@ describe('the suite brings its own environment (T-0119)', () => {
       for (const m of text.matchAll(/process\.env\.([A-Z_][A-Z0-9_]*)/g)) used.add(m[1]);
       for (const m of text.matchAll(/_ENV\s*=\s*'([A-Z_][A-Z0-9_]*)'/g)) used.add(m[1]);
     }
+    // Agent discovery reads the same executable search path as Git and npm.
+    // Only PATH is inherited infrastructure. All app settings remain covered.
+    assert.ok(used.has('PATH'));
+    assert.ok(!PRODUCT_ENV_VARS.includes('PATH'));
+    used.delete('PATH');
     const missing = [...used].filter((name) => !PRODUCT_ENV_VARS.includes(name)).sort();
+    // Both lists are read from the neutraliser: a variable it redirects is one
+    // it knows about, and the point of the check is that none is unknown to it.
     assert.deepStrictEqual(
       missing,
       [],

@@ -129,6 +129,18 @@
  *       # Both refuse before posting when the board runs no such session, and
  *       # both map every outcome through ONE table to an exit code and, under
  *       # --json, to the `reason` of the document they print (see the guide).
+ *   node tools/task.mjs acceptance-review T-0007 [--brief T-0007-01] [--json]
+ *       # AI-assisted acceptance review (T-0350): the task's acceptance criteria
+ *       # read against the "### Worker report" on its card, ONE ROW PER
+ *       # CRITERION so that silence is impossible, every row claiming coverage
+ *       # carrying a quote, and a quote that does not occur in the report being
+ *       # REFUSED rather than printed as evidence.
+ *       # It answers "does any text address this", never "is this satisfied".
+ *       # The whole result is marked AI-INFERRED / UNVERIFIED and is STORED
+ *       # NOWHERE: it is printed, and no flag writes it into the card. One audit
+ *       # line per call goes to .briefboard/model-calls.jsonl and carries none of
+ *       # the answer. Needs BRIEFBOARD_MODEL_URL and BRIEFBOARD_MODEL_NAME; with
+ *       # neither set it refuses (exit 5) and calls nothing.
  *   node tools/task.mjs archive [--dry-run]
  *       # moves every done/cancelled task to doc/backlog-archive.md, same format.
  *       # The archive is read-only afterwards; the board keeps showing those
@@ -142,6 +154,15 @@
  *       # reads .briefboard/sessions/registry.json of AGENTBOARD_ROOT; needs no
  *       # board of its own. Check it before sending a worker at a task: two
  *       # agents on one task/T-NNNN branch is the accident it exists to stop.
+ *   node tools/task.mjs release-session T-0007 [--confirm] [--json]
+ *       # A PERSON releases a session record that pins a task and that no code is
+ *       # entitled to end by itself: its board pid is alive in somebody else's
+ *       # hands and its identity token cannot say whose (T-0406). Without
+ *       # --confirm it only shows what it would release — the board pid, the
+ *       # token's answer and why, and the log — and exits 4 having written
+ *       # nothing. It REFUSES a record whose token agrees, because that board is
+ *       # alive and the session with it. Nothing is deleted: the record ends as
+ *       # `interrupted`, so `sessions` still shows the run that happened.
  *   node tools/task.mjs validate                     # structural check of doc/backlog.md (see server/validate.js)
  */
 
@@ -167,6 +188,8 @@ const {
   dependencyCycles,
   appendDescriptionSection,
   stripWorkerReports,
+  reworkRound,
+  recordReviewExit,
   updateBacklog,
   addTask,
   localStamp,
@@ -176,7 +199,29 @@ const {
   archivePathFor,
   findBriefFile,
   resolveLockTimeout,
+  REVIEW_VERDICTS,
+  EVIDENCE_TYPES,
+  EVIDENCE_CLASSES,
+  criterionHash,
+  buildReviewRow,
+  appendReviewRow,
+  lastReviewRecordNumber,
+  parseReviewRecords,
+  reviewCoverage,
 } = require('../server/parser.js');
+
+// The human decision record (T-0488). Required at the top rather than inside the
+// case block, because SPECS below builds its usage line out of these two lists —
+// a fourth decision type or a third subject kind then documents itself in the
+// message a person sees, instead of in a string beside the code that has one.
+const {
+  DECISION_TYPES,
+  SUBJECT_KINDS,
+  parseSubject,
+  buildDecisionRecord,
+  appendDecision,
+  readDecisions,
+} = require('../server/decisions.js');
 
 const TOOL_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // AGENTBOARD_ROOT points to the project whose doc/ we edit (defaults to the installation itself)
@@ -187,6 +232,13 @@ const BRIEF_DIR = path.join(ROOT, 'doc', 'brief');
 // Path as the reader would type it, for messages: the absolute one is noise in
 // a line whose point is "there is a second file".
 const rel = (p) => path.relative(ROOT, p).split(path.sep).join('/');
+
+// The one sanitiser for text that comes out of a file and reaches a terminal.
+// It was written here, in a CLI entry point nothing can require, so the four
+// other prints of such text could not reach it. It lives in server/trace.js now
+// - the module that reads both files, and the one that already holds
+// judgeHost(), the other guard on the same data (T-0436).
+const { termSafe } = require('../server/trace.js');
 
 // Local date+time stamp "YYYY-MM-DD HH:MM:SS" - shared implementation lives in
 // server/parser.js (nowStamp), used identically by the CLI and by server.js.
@@ -232,8 +284,79 @@ function withArchived(tasks) {
 // is written in the guide: a field that exists keeps its name, its type and its
 // meaning, new fields may appear in any release, and a consumer ignores what it
 // does not recognise.
-function listEntry(task, known) {
-  return {
+// ---------- what a task took (T-0344) ----------
+// `startedAt` and `endedAt` were both being recorded and the difference between
+// them was computed nowhere the CLI could see: `sessions` printed the start and
+// the log path, and `show` said nothing at all. This is that difference.
+//
+// Whole seconds, and the largest two units only: the figure answers "was this
+// card expensive", and a third unit adds precision nobody is asking a wall clock
+// for. Deliberately NOT locale-aware — the CLI speaks English everywhere, and
+// the board's own block is where this reads in the user's language.
+function formatSpent(ms) {
+  const total = Math.max(0, Math.round(Number(ms) / 1000));
+  if (!Number.isFinite(total)) return '0s';
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h) return `${h}h ${m}m`;
+  if (m) return `${m}m ${s}s`;
+  return `${s}s`;
+}
+
+// One session's own span. A run still going is measured up to now, which is what
+// makes it worth marking as unfinished wherever it is printed.
+function sessionDuration(session) {
+  const started = Date.parse(session.startedAt);
+  const ended = session.endedAt ? Date.parse(session.endedAt) : Date.now();
+  if (!Number.isFinite(started) || !Number.isFinite(ended)) return formatSpent(0);
+  return formatSpent(Math.max(0, ended - started));
+}
+
+// Every task's cost as the board would report it, read straight from the session
+// registry — or an empty map when no session ever ran here, which is an answer
+// and not a failure. The registry is read ONCE per command: `list` would
+// otherwise open it per task.
+function readCosts() {
+  try {
+    const { readSessionRegistry } = require('../server/sessions.js');
+    return readSessionRegistry(ROOT).costs || {};
+  } catch {
+    // A registry this CLI cannot read costs the caller a field, never the
+    // command: `show` exists to print the task.
+    return {};
+  }
+}
+
+// What a task cost, for the documents `show` and `list --json` print. Absent
+// when no session ever ran on it — a zero would claim the task was free, and
+// "nobody has run an agent on this" is a different statement.
+//
+// TOTALLED over every session, never the last one (T-0344): a card on its third
+// round whose figure covers only the third round is the more misleading of the
+// two answers, and it is misleading in the direction that hides the expensive
+// cards. `sessions` is where a single run's figure is listed, one per line.
+//
+// `spent` is the human's copy of `spentMs` and nothing is derived from it. There
+// is no threshold and no warning: a duration measures a machine and a task at
+// once, and no constant bounds both.
+function costEntry(cost) {
+  if (!cost || !cost.sessions) return null;
+  const out = {
+    sessions: cost.sessions,
+    spentMs: cost.durationMs,
+    spent: formatSpent(cost.durationMs),
+  };
+  // Both of these say which part of the number is missing rather than letting an
+  // understated figure pass for an exact one: `running` means it is still growing,
+  // `dropped` means the registry has already evicted that many of the task's runs.
+  if (cost.running) out.running = true;
+  if (cost.dropped) out.dropped = cost.dropped;
+  return out;
+}
+
+function listEntry(task, known, costs) {
+  const entry = {
     id: task.id,
     title: task.title,
     type: task.type,
@@ -246,6 +369,13 @@ function listEntry(task, known) {
     closed: task.closed,
     blockedBy: blockingDependencies(task, known),
   };
+  // Present only above 1, the same rule `show` and GET /api/board follow
+  // (T-0343): absent means the task was never sent back, which is most of them.
+  const round = reworkRound(task);
+  if (round > 1) entry.round = round;
+  const cost = costEntry(costs && costs[task.id]);
+  if (cost) entry.cost = cost;
+  return entry;
 }
 
 // Abort a mutation aimed at a task that is not in the live backlog. An archived
@@ -300,44 +430,14 @@ function nextBriefNumber(task) {
   return highest + 1;
 }
 
-// What the CLI may honestly say about a board that is open while we archive.
-// Since T-0186 a board writes .briefboard/boards/<pid>.json while it runs, so
-// this is a direct answer where T-0174 could only infer one — and the file is
-// never taken at face value: a board killed hard leaves it behind, so a trace
-// counts only when its pid is alive (server/trace.js).
-//
-// The session registry stays as the second witness for the one board a trace
-// cannot cover: one started by a briefboard older than TRACE_SINCE, which wrote
-// none. A record that survives reconciliation as `running` proves the board
-// process that started it is alive (server/sessions.js).
-function openBoards() {
-  const { readBoardTraces, TRACE_SINCE } = require('../server/trace.js');
-  const { readSessionRegistry } = require('../server/sessions.js');
-  const { dir, boards } = readBoardTraces(ROOT);
-  const traced = boards.filter((b) => b.alive);
-  const { sessions, file: registry, error: registryError } = readSessionRegistry(ROOT);
-  const untraced = [];
-  for (const s of sessions) {
-    if (s.status !== 'running' || !Number.isInteger(s.board)) continue;
-    if (traced.some((b) => b.pid === s.board) || untraced.includes(s.board)) continue;
-    untraced.push(s.board);
-  }
-  return { traced, untraced, dir, registry, registryError, since: TRACE_SINCE };
-}
-
-// One sentence about a live board for both places that print one - the archive
-// warning and the `board` command (T-0196). They differ in framing, not in what
-// they know, and a second wording drifts from the first the way a second
-// implementation does.
-function describeBoard(board) {
-  const where = board.port ? ` on ${board.host}:${board.port}` : ' at an address its trace does not record';
-  const version = board.version ? `, briefboard ${board.version}` : '';
-  const started = new Date(board.startedAt);
-  const when = board.startedAt
-    ? `, started ${Number.isNaN(started.getTime()) ? board.startedAt : localStamp(started)}`
-    : '';
-  return `a board is running for this project: pid ${board.pid}${where}${version}${when}`;
-}
+// What the CLI may honestly say about a board that is open while we archive, and
+// the sentence every place that prints one uses. Both live in
+// server/boardstatus.js since T-0326, because `briefboard status` prints the same
+// reading and a second implementation of one liveness check drifts apart silently
+// (T-0171, runGit).
+const boardStatus = () => require('../server/boardstatus.js');
+const openBoards = () => boardStatus().openBoards(ROOT);
+const describeBoard = (board) => boardStatus().describeBoard(board);
 
 function warnOpenBoard() {
   const { traced, untraced, dir, registry, since } = openBoards();
@@ -534,6 +634,11 @@ const SPECS = {
     usage: 'node tools/task.mjs summary [--label ui,docs] [--json]',
     hint: (positional) => `the label is a flag, not a position: --label ${positional[0]}`,
   },
+  insights: {
+    args: ['<enable|disable|status|prune>'],
+    flags: { project: 'value' },
+    usage: 'node tools/task.mjs insights <enable|disable|status|prune> [--project <existing-project-id>]',
+  },
   // The two commands that act through a running board (T-0319, T-0320). One task
   // and one optional flag each: there is deliberately no --force here, because the
   // override of the dependency gate stays where it warns loudly - `status T-0007
@@ -555,9 +660,89 @@ const SPECS = {
   // `rework`, which says something was reviewed. What is resumed is the WORK: it
   // was begun, its session is gone, and the card never moved.
   resume: { args: ['T-0007'], flags: { json: 'bool' }, usage: 'node tools/task.mjs resume T-0007 [--json]' },
+  // The one command that asks a model anything (T-0350). --brief and not a
+  // second positional: a card may link several briefs and the flag has to be
+  // absent-able, which a positional in slot two cannot be while the id is in
+  // slot one. No --force and nothing that writes: this command has no write to
+  // override, by design.
+  'acceptance-review': {
+    args: ['T-0007'],
+    flags: { brief: 'value', json: 'bool' },
+    usage: 'node tools/task.mjs acceptance-review T-0007 [--brief T-0007-01] [--json]',
+    hint: (positional) =>
+      positional.length > 1 && BRIEF_ID_RE.test(positional[1])
+        ? `the brief is a flag, not a position: --brief ${positional[1]}`
+        : '',
+  },
+  // The per-criterion review record (T-0384). One subcommand and not two,
+  // because it is one object: `review-record T-0007` reads it, and the write
+  // flags write one row of it. The write is the ONLY writer there is — nothing
+  // in the server routes to it and no model reaches it (asserted structurally in
+  // tests/review-record.test.js), which is the point of putting it here.
+  //
+  // --evidence is repeatable rather than comma-separated: a reference is a path,
+  // a branch name or a session id, and any of those may carry a comma.
+  'review-record': {
+    args: ['T-0007'],
+    flags: {
+      brief: 'value',
+      criterion: 'value',
+      verdict: 'value',
+      reasoning: 'value',
+      evidence: 'values',
+      new: 'bool',
+      json: 'bool',
+    },
+    usage:
+      'node tools/task.mjs review-record T-0007 [--brief T-0007-01] [--json]\n' +
+      `       node tools/task.mjs review-record T-0007 --criterion 3 --verdict <${REVIEW_VERDICTS.join('|')}>` +
+      ' --reasoning "..." [--evidence <type>:<ref>] [--brief T-0007-01] [--new]\n' +
+      `       evidence types: ${EVIDENCE_TYPES.map((t) => `${t} (${EVIDENCE_CLASSES[t]})`).join(', ')}` +
+      ' — the class comes with the type and is never given',
+    hint: (positional) =>
+      positional.length > 1 && /^\d+$/.test(positional[1])
+        ? `the criterion is a flag, not a position: --criterion ${positional[1]}`
+        : '',
+  },
+  // The durable human decision (T-0488). One command and not two, for
+  // review-record's reason: it is one object, read with no write flags and
+  // written with them. It takes NO positional, because the thing it is about is
+  // not always a task — a decision names its subject by kind and id, and `item`
+  // is a kind whose ids are the producer's, not this board's.
+  //
+  // --actor has no default, no fallback and no environment variable behind it.
+  // That absence is the card: an inferred actor is a decision attributed to a
+  // person who did not make it, which is worse than an unattributed one.
+  'decision-record': {
+    args: [],
+    flags: { subject: 'value', actor: 'value', type: 'value', reason: 'value', context: 'value', json: 'bool' },
+    usage:
+      `node tools/task.mjs decision-record [--subject <${SUBJECT_KINDS.join('|')}>:<id>] [--json]\n` +
+      `       node tools/task.mjs decision-record --subject <${SUBJECT_KINDS.join('|')}>:<id> --actor "..."` +
+      ` --type <${DECISION_TYPES.join('|')}> [--reason "..."] [--context "..."]\n` +
+      '       the actor is given and never inferred: there is no default and nothing to fall back to',
+    hint: (positional) =>
+      TASK_ID_RE.test(positional[0] || '')
+        ? `the subject is a flag and carries its kind: --subject task:${positional[0]}`
+        : '',
+  },
   archive: { args: [], flags: { 'dry-run': 'bool' }, usage: 'node tools/task.mjs archive [--dry-run]' },
   board: { args: [], flags: {}, usage: 'node tools/task.mjs board' },
   sessions: { args: [], flags: {}, usage: 'node tools/task.mjs sessions' },
+  // Its own command and not a flag on anything (T-0406). `stop` asks a board to
+  // stop a session it owns, and the whole situation here is that there is no
+  // such board to ask: reusing that word would make it mean two different things
+  // depending on whether anything is running.
+  //
+  // `--confirm` and not a plain do-it: without it the command shows what it
+  // would release and writes nothing, so the facts a person is being asked to
+  // judge — the board pid, what the token said and why, the log — are in front
+  // of them BEFORE they decide, not printed afterwards as a receipt.
+  'release-session': {
+    args: ['T-0007'],
+    flags: { confirm: 'bool', json: 'bool' },
+    usage: 'node tools/task.mjs release-session T-0007 [--confirm] [--json]',
+  },
   validate: { args: [], flags: {}, usage: 'node tools/task.mjs validate' },
 };
 
@@ -653,6 +838,51 @@ function parseArgs(name, argv) {
 // Duplicates and blanks collapse for the same reason - `--label ui,ui` is one
 // alternative and always was. Only the comma is read here, and only because the
 // format defines it as the separator (a name may not contain one).
+// One `--evidence` argument of `review-record`, read into the reference a row
+// stores (T-0384).
+//
+// The grammar is `<type>:<ref>`, and for `artifact` a trailing `@<commit>`,
+// because a path is evidence only together with the commit it is read at.
+//
+// There is deliberately NO place in it for an epistemic class. The class is a
+// property of the type (EVIDENCE_CLASSES) and is derived on every read, so a
+// writer reaching for one has nowhere to put it: `report:x:OBSERVED` records a
+// reference of type `report` whose ref happens to read "x:OBSERVED", and it is
+// REPORTED, visibly and unpromotably. That is what stops "reported" from being
+// upgraded to "observed" by whoever is typing.
+//
+// What is checked here is the SHAPE, never the existence of the thing pointed
+// at: resolving a session id or a commit is the job of the systems that hold
+// them, and a record that resolved its own references would be the second source
+// of truth this card exists not to build.
+function evidenceRef(spec) {
+  const raw = String(spec == null ? '' : spec).trim();
+  const types = () => EVIDENCE_TYPES.map((t) => `${t} (${EVIDENCE_CLASSES[t]})`).join(', ');
+  const colon = raw.indexOf(':');
+  if (colon === -1)
+    dieUsage('review-record', `--evidence takes <type>:<ref>, and ${quote(raw)} names no type`, `types: ${types()}`);
+  const type = raw.slice(0, colon).trim();
+  let ref = raw.slice(colon + 1).trim();
+  if (!EVIDENCE_TYPES.includes(type))
+    dieUsage('review-record', `${quote(type)} is not an evidence type`, `types: ${types()}`);
+  if (!ref) dieUsage('review-record', `--evidence ${quote(raw)} names a ${type} and nothing to point at`);
+  let at = '';
+  if (type === 'artifact') {
+    // The LAST @: a path may contain one, a commit may not.
+    const cut = ref.lastIndexOf('@');
+    const commit = cut === -1 ? '' : ref.slice(cut + 1).trim();
+    if (cut < 1 || !commit)
+      dieUsage(
+        'review-record',
+        'an artifact is evidence only together with the commit it is read at',
+        `--evidence artifact:${ref}@<commit>`
+      );
+    at = commit;
+    ref = ref.slice(0, cut).trim();
+  }
+  return { type, ref, at };
+}
+
 function labelSetsOf(name, values) {
   const sets = [];
   for (const raw of values || []) {
@@ -773,31 +1003,12 @@ function runnableTasks(tasks, known) {
 // `interrupted`). A CLI that spawned one itself would orphan it, so with no board
 // running these commands refuse and write nothing.
 
-// Every outcome, mapped ONCE to the exit code a shell reads and to the `reason`
-// a --json consumer reads, so `$?` and the document can never say different
-// things. 0 is success; 1 stays what it is for every other subcommand - a usage
-// or argument error, refused before a board is even looked for.
-//
-// The first three are the CLI's own (it is the side that knows where boards are);
-// `not-configured` is the CLI's too, read from the board's meta before posting.
-// The rest are the server's answer, translated.
-const DISPATCH_EXITS = {
-  'no-board': 2,
-  'board-unreachable': 3,
-  'ambiguous-board': 4,
-  'not-configured': 5,
-  'no-task': 6,
-  'bad-status': 7,
-  blocked: 8,
-  'already-running': 9,
-  'session-failed': 10,
-  'board-error': 11,
-  // Made by `rework` and `resume` - the two dispatches onto a task past `ready`
-  // (T-0329, T-0333) - and worth a code rather than the generic `bad-status`: the
-  // branch carrying the work is gone, and that is fixed by finding the branch,
-  // not by retrying anything.
-  'no-branch': 12,
-};
+// Every outcome, mapped once to the exit code a shell reads and to the `reason`
+// a --json consumer reads. The table itself is server/boardstatus.js's
+// BOARD_EXITS since T-0326, because `briefboard stop` raises three of the same
+// reasons and a second numbering is how two commands come to disagree about what
+// exit 3 means.
+const { BOARD_EXITS: DISPATCH_EXITS } = require('../server/boardstatus.js');
 
 // What each command posts to, what the board's meta calls the session it would
 // start, and whether the action moves the card. This table IS the difference
@@ -839,26 +1050,15 @@ function envNameOf(name) {
   return `${REVIEW_ENV} (or ${LEGACY_REVIEW_ENV})`;
 }
 
-// The address to dial, from the address the board bound. A board that bound every
-// interface holds the loopback addresses itself since T-0133, so loopback is both
-// reachable and what the board's own Host check accepts under a loopback bind.
-function boardOrigin(board) {
-  const raw = board.host;
-  let host;
-  if (!raw || raw === '0.0.0.0') host = '127.0.0.1';
-  else if (raw === '::' || raw === '::0') host = '[::1]';
-  else host = raw.includes(':') ? `[${raw}]` : raw;
-  return `http://${host}:${board.port}`;
-}
-
-// The one board to post to, or the refusal that there is not exactly one. It
-// reads openBoards() - the same reading `board` prints and the archive warning
-// makes - and never a second one. Picking between two boards is exactly the
-// decision these commands exist to make explicit, so it refuses instead.
+// The one board to post to, or the refusal that there is not exactly one. The
+// DECISION is chooseBoard() in server/boardstatus.js - the same one `stop` makes
+// (T-0326) - and only the wording is here: a dispatch that will not guess and a
+// stop that will not guess are different sentences about one reading.
 function dispatchBoard(name) {
-  const { traced, untraced, dir, registry, since } = openBoards();
-  const found = traced.length + untraced.length;
-  if (found === 0) {
+  const { boardOrigin, chooseBoard } = boardStatus();
+  const sel = chooseBoard(ROOT);
+  const { traced, untraced, dir, registry, since, found } = sel;
+  if (sel.reason === 'no-board') {
     return {
       reason: 'no-board',
       error: `no board is running for this project: no live entry in ${rel(dir)}, and no session running either`,
@@ -867,7 +1067,7 @@ function dispatchBoard(name) {
         `start one in ${ROOT} (briefboard serve) and run this again. Nothing was written.`,
     };
   }
-  if (found > 1) {
+  if (sel.reason === 'ambiguous-board') {
     const listed = traced
       .map((b) => `pid ${b.pid}${b.port ? ` on ${b.host}:${b.port}` : ' (address unknown)'}`)
       .concat(untraced.map((pid) => `pid ${pid} (address unknown)`))
@@ -881,9 +1081,8 @@ function dispatchBoard(name) {
         .concat(untraced.map((pid) => ({ pid, url: null }))),
     };
   }
-  const [board] = traced;
-  if (!board || !board.port) {
-    const pid = board ? board.pid : untraced[0];
+  if (sel.reason === 'board-unreachable') {
+    const { board, pid } = sel;
     return {
       reason: 'board-unreachable',
       error: `a board is running for this project (pid ${pid}) but its trace records no address`,
@@ -894,7 +1093,7 @@ function dispatchBoard(name) {
             `it predates briefboard ${since}, and such a board cannot say where it listens. Restart it. Nothing was written.`,
     };
   }
-  return { board: { pid: board.pid, url: boardOrigin(board) } };
+  return { board: { pid: sel.pid, url: sel.url } };
 }
 
 // How long the board may take to answer, and not a number of its own: /start
@@ -945,25 +1144,29 @@ function boardRequest(url, { method }) {
   });
 }
 
-// Which refusal the server just made. Both endpoints answer a refusal with
-// `error` and nothing else — unlike /done and /remove-worktree they carry no
-// `reason` field — so the two 409s /start can give are told apart by the server's
-// own words. Inventing a reason string the endpoints do not use was the other
-// option, and a machine consumer cannot tell an invented one from a real one; the
-// missing field is filed as its own card instead (T-0323). /review has only one
-// 409 ("task is not in review"), so it never reaches the branch below.
+// Which refusal the server just made — read from the `reason` field every
+// dispatch endpoint now answers with (T-0323), and from NO server prose at all.
+//
+// This used to match /unfinished dependencies/ against the server's own English,
+// because /start and /review sent `{error}` alone while /done and
+// /remove-worktree already sent `{error, reason}`. /start can refuse with 409 for
+// two different reasons — the `ready` gate and the dependency gate — so that
+// regexp was the only thing telling them apart, and rewording one sentence in
+// server/server.js would have silently turned this command's `blocked` (exit 8)
+// into `bad-status` (exit 7) with every test still green. Do not reintroduce a
+// message match here; tests/task-cli-dispatch.test.js reworded both messages and
+// asserts the codes do not move.
+//
+// The status fallback below is not prose — it is the HTTP code, which is part of
+// the contract. It stands for a board older than this CLI, or one answering a
+// 409 whose class this side does not know: `bad-status` is then the honest
+// generic, and an unmappable `reason` is treated as no reason at all rather than
+// trusted into a code the table cannot explain.
 function classifyRefusal(res) {
-  // /rework and /resume do carry one, and every value they send is a key of the
-  // table above. Read first and trusted only when the table knows it: a reason this
-  // side cannot map is no better than no reason at all, and the message-reading
-  // below is what still tells /start's two 409s apart.
   const said = res.body && res.body.reason;
   if (said && Object.prototype.hasOwnProperty.call(DISPATCH_EXITS, said)) return said;
   if (res.status === 404) return 'no-task';
-  if (res.status === 409) {
-    const message = String((res.body && res.body.error) || res.text);
-    return /unfinished dependencies/i.test(message) ? 'blocked' : 'bad-status';
-  }
+  if (res.status === 409) return 'bad-status';
   return 'board-error';
 }
 
@@ -1128,6 +1331,59 @@ async function runDispatch(name, id, wantJson) {
   dispatchEnd(doc, doc.error, wantJson);
 }
 
+// What `release-session` leaves with (T-0406). Its own table and not
+// BOARD_EXITS: every code in that one classifies what a BOARD said over HTTP,
+// and this command speaks to no board — that is the whole situation it is for.
+// Borrowing those numbers would give a caller a code whose documented meaning
+// names a conversation that never happened.
+const RELEASE_EXITS = {
+  // Nothing pins the task, so there was nothing to release. A refusal and not a
+  // success: the caller asked for a release and did not get one, and an exit 0
+  // here would read in a script as "the pin is gone because I cleared it"
+  // (T-0220). The line says which of the two it is.
+  'no-record': 2,
+  // The token AGREES: that board is the process holding the pid, so the session
+  // is live. The one refusal this command exists to make.
+  'board-alive': 3,
+  // A releasable record and no --confirm. Nothing was written.
+  'not-confirmed': 4,
+  'registry-unreadable': 5,
+  // Another writer held the registry lock past the budget (T-0385). Nothing was
+  // written, and the same call can simply be made again.
+  'registry-locked': 6,
+  'write-failed': 7,
+};
+
+// The facts the card requires this command to name about the record it is acting
+// on, in one place so the refusal and the release say them identically. Every
+// one of them is something a person cannot check from the outside: the pid is
+// held by a stranger, the token's answer is computed, and the log is the only
+// evidence of what ran.
+function releaseLines(s) {
+  const started = s.startedAt ? localStamp(new Date(s.startedAt)) : '(no start recorded)';
+  return [
+    `  board pid ${s.board} — ${termSafe(s.kind) || '(kind not recorded)'} session started ${started}`,
+    `  identity token: ${s.verdict} (${s.tokenReason}) — ${s.explanation}`,
+    `  board entry: ${s.boardTrace ? termSafe(s.boardTrace) : '(the record names none)'}`,
+    `  log: ${s.logPath ? termSafe(s.logPath) : '(the record names none)'}`,
+  ];
+}
+
+// One document under --json, the same facts as lines otherwise, and the exit
+// code the table gives the reason (T-0304's contract). A refusal goes entirely
+// to stderr, including its detail lines: a caller reading stdout must not find
+// a description of a record that was left exactly as it was.
+function releaseEnd(doc, lines, wantJson) {
+  if (wantJson) console.log(JSON.stringify(doc, null, 2));
+  else if (doc.ok) for (const line of lines) console.log(line);
+  else {
+    console.error('ERROR: ' + lines[0]);
+    for (const line of lines.slice(1)) console.error(line);
+    if (doc.hint) console.error('  ' + doc.hint);
+  }
+  process.exitCode = doc.exit;
+}
+
 const [cmd, ...rest] = process.argv.slice(2);
 
 // Mutating commands (add/status/brief) run their read-modify-write inside
@@ -1148,6 +1404,28 @@ function withUpdate(mutate) {
 }
 
 switch (cmd) {
+  case 'insights': {
+    const { positional: [action], flags } = parseArgs(cmd, rest);
+    if (!['enable', 'disable', 'status', 'prune'].includes(action) || ('project' in flags && (action !== 'enable' || !flags.project))) {
+      dieUsage(cmd, 'choose an action; --project attaches an existing project identity when enabling');
+    }
+    const insights = require('../server/insights.js');
+    try {
+      let result;
+      if (action === 'enable') result = await insights.enrollInsights(ROOT, { projectId: flags.project });
+      if (action === 'disable') result = { disabled: await insights.disableInsights(ROOT) };
+      if (action === 'prune') result = await insights.pruneInsights();
+      if (action === 'status') {
+        const enrollment = await insights.getEnrollment(ROOT);
+        const { health } = await insights.readInsights();
+        result = { enabled: Boolean(enrollment), projectId: enrollment?.projectId ?? null, dataDirectory: insights.dataRoot(), health };
+      }
+      console.log(JSON.stringify(result, null, 2));
+    } catch (error) {
+      fail(error.insightsReason ?? 'Insights store unavailable');
+    }
+    break;
+  }
   case 'add': {
     const { flags: f } = parseArgs(cmd, rest);
     // Flag-level check first, so a missing --title names the flag the user
@@ -1203,19 +1481,41 @@ switch (cmd) {
     // neither carried the usage line (T-0273).
     if (!id) dieUsage(cmd, 'status needs the task whose status is being set');
     if (!STATUSES.includes(status)) dieUsage(cmd, `status must be one of: ${STATUSES.join(', ')}`);
-    withUpdate((tasks) => {
+    const changed = withUpdate((tasks) => {
       const t = tasks.find((x) => x.id === id);
       if (!t) failMissing(id);
-      // Lifecycle guard: the transition t.status -> status must be allowed by the
-      // state graph (server/parser.js TRANSITIONS). Same-status is an idempotent
-      // no-op. --force bypasses the graph (for manual correction) but shouts about it.
-      if (status !== t.status) {
-        const allowed = TRANSITIONS[t.status] || [];
-        if (force) {
-          console.error(`WARNING: forced transition ${t.status} -> ${status} (bypasses lifecycle graph)`);
-        } else if (!allowed.includes(status)) {
-          fail(`invalid transition ${t.status} -> ${status} for ${id}; allowed from ${t.status}: ${allowed.length ? allowed.join(', ') : '(none — terminal status)'} (for manual correction: --force)`);
-        }
+      // A same-status write is a no-op that touches NOTHING (T-0391). This comment
+      // has always said "idempotent no-op"; the code below it did not - the `closed`
+      // assignment ran whether the status changed or not, so re-issuing `status <id>
+      // done` on a card already done replaced its closing stamp with today's. An
+      // ordinary retry was enough, and the old date went without a trace: no record
+      // is appended the way a priority change appends one, and `validate` checks the
+      // shape of `closed`, never its relationship to anything.
+      //
+      // Returning here rather than guarding that one assignment is the point: the
+      // rule is the WRITE, not the field. Everything below is now reached only by a
+      // real transition, so nothing added to this branch later can start writing on
+      // a retry either - and recordReviewExit's silence in the same-status case
+      // stops being an accident of `t.status !== 'review'` and becomes the reason it
+      // is not called. The two preconditions below are skipped for the same reason:
+      // they qualify a state this command is about to create, and a no-op creates
+      // none. A briefless card sitting in `ready` is real, but it is `validate`'s to
+      // report - refusing to do nothing does not fix it.
+      //
+      // --force does NOT re-close an already-closed card, deliberately. Here it
+      // means one thing, "bypass the lifecycle graph" (see the warning below), and a
+      // same-status write crosses no edge of that graph. It could not do the job
+      // anyway: the only value it can write is today(), and a `closed` date worth
+      // correcting is rarely wrong by not being today. A wrong stamp is fixed where
+      // it is written - the `- closed:` line in doc/backlog.md (or in the archive),
+      // in the format agents/PROTOCOL.md gives and `validate` checks - by an edit
+      // that states the right date instead of guessing it.
+      if (status === t.status) return false;
+      const allowed = TRANSITIONS[t.status] || [];
+      if (force) {
+        console.error(`WARNING: forced transition ${t.status} -> ${status} (bypasses lifecycle graph)`);
+      } else if (!allowed.includes(status)) {
+        fail(`invalid transition ${t.status} -> ${status} for ${id}; allowed from ${t.status}: ${allowed.length ? allowed.join(', ') : '(none — terminal status)'} (for manual correction: --force)`);
       }
       // The "ready requires a brief" rule is a format invariant, not a transition,
       // so it holds even under --force.
@@ -1243,10 +1543,19 @@ switch (cmd) {
           }
         }
       }
+      // The transition out of review, written down before it is performed
+      // (T-0348). Here rather than only in the board's /rework because this
+      // command is the OTHER way a card leaves review, and a record kept by one
+      // of two paths is a record nobody can read.
+      recordReviewExit(t, status);
       t.status = status;
       t.closed = status === 'done' || status === 'cancelled' ? today() : '';
+      return true;
     });
-    console.log(`${id} -> ${status}`);
+    // A no-op says so. Printing `${id} -> ${status}` either way is how a retry gets
+    // read - by a person, and by an orchestrator reading a log - as having moved
+    // something; the arrow is kept for the transitions that happened.
+    console.log(changed ? `${id} -> ${status}` : `${id} already ${status} (unchanged)`);
     break;
   }
 
@@ -1564,6 +1873,17 @@ switch (cmd) {
     const fromArchive = t ? null : readArchivedTasks(BACKLOG).find((x) => x.id === id);
     t = t || fromArchive || die(`task ${id} not found (looked in ${rel(BACKLOG)} and ${rel(ARCHIVE)})`);
     const out = { ...t };
+    // Which round of work this is, above the first (T-0343). Derived from the
+    // description as stored, never from the lean copy below: `--full` must not
+    // change the number, and a `show` that reported a different round depending
+    // on a display flag would be worse than one that reported none.
+    const round = reworkRound(t);
+    if (round > 1) out.round = round;
+    // What the agents on it have spent, totalled over every session (T-0344).
+    // Absent when none ever ran — including for most archived tasks, whose runs
+    // the registry evicted long ago.
+    const cost = costEntry(readCosts()[t.id]);
+    if (cost) out.cost = cost;
     // Where the task was found is part of the answer, in the same way T-0161's
     // `omitted` is: an archived task is closed and is NOT in doc/backlog.md, so
     // nothing can be written to it and its id will never be reused.
@@ -1601,8 +1921,10 @@ switch (cmd) {
     const { flags: f } = parseArgs(cmd, rest);
     const { tasks, known, archived } = selectTasks(cmd, f, 'all' in f);
     if ('json' in f) {
+      // Read once for the whole listing, not once per task (T-0344).
+      const costs = readCosts();
       console.log(
-        JSON.stringify({ tasks: tasks.map((t) => listEntry(t, known)), count: tasks.length }, null, 2)
+        JSON.stringify({ tasks: tasks.map((t) => listEntry(t, known, costs)), count: tasks.length }, null, 2)
       );
     } else {
       for (const t of tasks) console.log(`${t.id}  ${t.priority}  ${t.status.padEnd(11)}  ${t.title}`);
@@ -1625,8 +1947,13 @@ switch (cmd) {
     // question with no members, which is different from asking a wrong one.
     const runnable = runnableTasks(tasks, known);
     if ('json' in f) {
+      const costs = readCosts();
       console.log(
-        JSON.stringify({ tasks: runnable.map((t) => listEntry(t, known)), count: runnable.length }, null, 2)
+        JSON.stringify(
+          { tasks: runnable.map((t) => listEntry(t, known, costs)), count: runnable.length },
+          null,
+          2
+        )
       );
     } else {
       // No status column: every row here is `ready` by construction, and a
@@ -1676,6 +2003,21 @@ switch (cmd) {
         (t) => !CLOSED_STATUSES.includes(t.status) && blockingDependencies(t, known).length > 0
       ).length,
       runnable: runnable.map((t) => t.id),
+      // Cards that have been through review and come back, counted the way
+      // `blocked` above is: cross-cutting, not a status (T-0343).
+      //
+      // NO THRESHOLD, and do not invent one. "Went back at least once" is
+      // `round > 1`, which is definitional rather than a judgement about how much
+      // rework is too much — this project has closed six cards on constants that
+      // bound one population and were justified by another. A reader who wants
+      // the worst offenders has `reworked` to look them up by.
+      //
+      // Closed tasks are NOT excluded, unlike `blocked`: `blocked` means waiting,
+      // and nothing done is waiting, but a card that took three rounds took them
+      // whether or not it has since been accepted — and that history is most of
+      // what this number is for. reworkRound() already discounts the verdict that
+      // CLOSED a card, so a task accepted on its first review is not counted here.
+      reworked: tasks.filter((t) => reworkRound(t) > 1).map((t) => t.id),
       // `total > 0` looks like a bug until you have thought about a typo'd label.
       // Set theory says a scope with no unfinished tasks is finished; a
       // supervisor acting on that reads `--label phase4` as "phase 4 is done".
@@ -1692,6 +2034,11 @@ switch (cmd) {
       console.log(`total: ${doc.total}   complete: ${doc.complete ? 'yes' : 'no'}`);
       console.log('  ' + STATUSES.map((s) => `${s} ${doc[s]}`).join('  '));
       console.log(`  blocked ${doc.blocked}   runnable ${doc.runnable.length}${doc.runnable.length ? ': ' + doc.runnable.join(', ') : ''}`);
+      // Only when there are any: a scope where nothing was ever sent back reads
+      // exactly as it did before this line existed.
+      if (doc.reworked.length) {
+        console.log(`  reworked ${doc.reworked.length}: ${doc.reworked.join(', ')}`);
+      }
     }
     break;
   }
@@ -1699,6 +2046,123 @@ switch (cmd) {
   // The four clients of the board's own actions (T-0319, T-0320, T-0329, T-0333).
   // Everything they do beyond checking how they were CALLED is in runDispatch()
   // above, shared whole: one board lookup, one exit table, one document.
+  // AI-assisted acceptance review (T-0350): the card's acceptance criteria read
+  // against the worker report on that card, one row per criterion.
+  //
+  // Four things here are decisions rather than details.
+  //
+  // **It stores nothing.** The reading is PRINTED and kept nowhere; there is no
+  // flag that writes it into the card and there must not be one. Model prose in
+  // a description is, six months later, indistinguishable from a measured claim,
+  // and this project's whole quality argument is that claims come from
+  // measurement. What IS written is one audit line — that a call happened, to
+  // which model, about which card — carrying none of the answer.
+  //
+  // **It answers "does any text address this", never "is this satisfied".** The
+  // corpus is unlabelled prose in which a claim and a measurement look identical,
+  // and every word printed is chosen so that "no text found" cannot be read as
+  // "not done".
+  //
+  // **It refuses ambiguity rather than picking.** A card with two briefs has two
+  // criteria lists, and reading the report against the wrong one produces a page
+  // of "NO TEXT FOUND" that looks exactly like a finding.
+  //
+  // **Unset means absent**, the standard slice A set: with no model configured
+  // it refuses, makes no call, writes no audit line, and leaves the board as it
+  // found it.
+  case 'acceptance-review': {
+    const { flags: f, positional } = parseArgs(cmd, rest);
+    const wantJson = 'json' in f;
+    const id = positional[0];
+    if (!id) dieUsage(cmd, 'acceptance-review needs the task whose report is being read');
+    // A malformed id is a wrong CALL and exits 1 before anything is looked up,
+    // the same way the dispatch commands treat one.
+    if (!TASK_ID_RE.test(id)) dieUsage(cmd, `"${id}" is not a task id (expected T-NNNN)`);
+
+    const review = require('../server/acceptance-review.js');
+    const model = require('../server/model.js');
+
+    // Both files. A CLOSED card is exactly the kind worth re-reading, and after
+    // an `archive` run most ids live in the archive.
+    const task =
+      readTasks().find((x) => x.id === id) ||
+      readArchivedTasks(BACKLOG).find((x) => x.id === id) ||
+      die(`task ${id} not found (looked in ${rel(BACKLOG)} and ${rel(ARCHIVE)})`);
+
+    const briefId = f.brief || (task.briefs.length === 1 ? task.briefs[0] : '');
+    if (!briefId)
+      die(
+        task.briefs.length === 0
+          ? `${id} links no brief, so it has no acceptance criteria to be read against`
+          : `${id} links ${task.briefs.length} briefs (${task.briefs.join(', ')}), each with its own ` +
+              `criteria; say which one with --brief ${task.briefs[0]}`
+      );
+    if (!task.briefs.includes(briefId))
+      die(`${id} does not link ${briefId} (it links: ${task.briefs.join(', ') || 'nothing'})`);
+    const briefFile =
+      findBriefFile(BRIEF_DIR, briefId) || die(`brief ${briefId} has no file in ${rel(BRIEF_DIR)}`);
+
+    const criteria = review.extractCriteria(fs.readFileSync(briefFile, 'utf8'));
+    if (criteria.length === 0)
+      die(
+        `${rel(briefFile)} lists no acceptance criteria: no "- [ ]" line under an ` +
+          '"Acceptance criteria" / "Критерии приёмки" heading'
+      );
+    const report = review.extractReport(task.description);
+    if (!report)
+      die(`${id} has no "### Worker report" section, so there is nothing to read the criteria against`);
+
+    const settings = model.readModelSettings();
+    for (const w of settings.warnings) console.error('WARNING: ' + w);
+    if (!settings.configured) {
+      const error =
+        `no model is configured (${settings.reason}), so this command has nothing to ask. ` +
+        `Set ${model.URL_ENV} to an OpenAI-compatible base URL and ${model.MODEL_ENV} to a model it serves.`;
+      dispatchEnd(
+        {
+          ok: false,
+          marking: review.MARKING,
+          operation: review.OPERATION,
+          card: id,
+          brief: briefId,
+          reason: model.NOT_CONFIGURED,
+          exit: 5,
+          error,
+        },
+        error,
+        wantJson
+      );
+      break;
+    }
+
+    const result = await review.reviewAcceptance({
+      client: model.createModelClient(settings),
+      criteria,
+      report,
+      card: id,
+      brief: briefId,
+    });
+
+    // The audit line goes down on BOTH outcomes and before the answer is
+    // printed: a call that failed is still a call that happened, and a run whose
+    // stdout goes into something that dies still leaves the record.
+    if (!review.appendAudit(ROOT, review.auditRecord(result, today())))
+      console.error(`WARNING: could not write the audit line to ${rel(review.auditPath(ROOT))}`);
+
+    // Under --json exactly one document reaches stdout, whichever way it went.
+    // Otherwise a failure is stderr's, like every other refusal here — but it is
+    // still rendered, marking and all, because a failure printed without the
+    // marking is a place where the boundary goes unstated.
+    if (wantJson) console.log(JSON.stringify(review.renderJson(result), null, 2));
+    else if (result.ok) console.log(review.renderText(result));
+    else console.error(review.renderText(result));
+    // process.exitCode and not process.exit(), for runDispatch's reason: a socket
+    // has just closed, and exiting on top of that teardown aborted node on
+    // Windows. Nothing holds the loop open, so the process leaves with this.
+    process.exitCode = result.ok ? 0 : 11;
+    break;
+  }
+
   case 'start':
   case 'review-start':
   case 'rework':
@@ -1710,6 +2174,349 @@ switch (cmd) {
     // wrong CALL, and those exit 1 without a board being looked for at all.
     if (!TASK_ID_RE.test(id)) dieUsage(cmd, `"${id}" is not a task id (expected T-NNNN)`);
     await runDispatch(cmd, id, 'json' in f);
+    break;
+  }
+
+  // The per-criterion review record (T-0384). Reading it is the whole of what
+  // makes an ABSENCE visible — `done` is deliberately not gated on a complete
+  // record, so a card accepted with no rows has to SAY that rather than merely
+  // fail to say the opposite.
+  case 'review-record': {
+    const { flags: f, positional } = parseArgs(cmd, rest);
+    const id = positional[0];
+    if (!id) dieUsage(cmd, 'review-record needs the task whose record is read or written');
+    if (!TASK_ID_RE.test(id)) dieUsage(cmd, `${quote(id)} is not a task id (expected T-NNNN)`);
+    const wantJson = 'json' in f;
+
+    // Which of the two things this call is. ANY write flag makes it a write, so
+    // a half-typed one — `--criterion 3` with no verdict — is refused as the
+    // write it was meant to be, instead of quietly printing the record and
+    // exiting 0 as though a row had gone in.
+    const writing = ['criterion', 'verdict', 'reasoning', 'evidence', 'new'].some((flag) => flag in f);
+
+    // The one reader of a brief's criteria this project has (T-0350). Required
+    // rather than reimplemented: a second definition of "what a criterion is"
+    // would make the hash below address a different thing than the AI operation
+    // reads, and the two would drift without either of them being wrong.
+    // Nothing of the model layer is reached by this — extractCriteria is a pure
+    // function over the text of a file.
+    const { extractCriteria } = require('../server/acceptance-review.js');
+
+    // Both files on the read: a CLOSED card is exactly the one worth asking
+    // this about, since "what was this accepted on?" is a question asked after
+    // the fact. The write stays live-only, like every other write here.
+    const task = writing
+      ? null
+      : readTasks().find((x) => x.id === id) ||
+        readArchivedTasks(BACKLOG).find((x) => x.id === id) ||
+        die(`task ${id} not found (looked in ${rel(BACKLOG)} and ${rel(ARCHIVE)})`);
+
+    if (!writing) {
+      const records = parseReviewRecords(task.description);
+      const rows = records.reduce((n, r) => n + r.rows.length, 0);
+      const unreadable = records.reduce((n, r) => n + r.unreadable, 0);
+      const briefIds = f.brief ? [f.brief] : task.briefs;
+      const briefs = briefIds.map((briefId) => {
+        const file = findBriefFile(BRIEF_DIR, briefId);
+        if (!file) return { brief: briefId, unreadable: `no file in ${rel(BRIEF_DIR)}` };
+        const criteria = extractCriteria(fs.readFileSync(file, 'utf8'));
+        // Zero criteria is NOT "everything is covered". Reporting 0/0 on a brief
+        // whose criteria this version cannot find would read as a clean card,
+        // which is the one wrong answer a machine consumer cannot detect.
+        if (criteria.length === 0)
+          return { brief: briefId, unreadable: `${rel(file)} lists no acceptance criteria` };
+        return reviewCoverage(records, criteria, briefId);
+      });
+      // Rows written against a brief this card does not link any more. Counted
+      // rather than dropped, for `unreadable`'s reason.
+      const linked = new Set(briefIds);
+      const foreign = records
+        .flatMap((r) => r.rows)
+        .filter((row) => !linked.has(row.brief))
+        .map((row) => row.brief || '(no brief)');
+
+      if (wantJson) {
+        console.log(
+          JSON.stringify({ card: id, records: records.length, rows, unreadable, briefs, foreign }, null, 2)
+        );
+        break;
+      }
+      const out = [];
+      out.push(
+        records.length === 0
+          ? `${id} has NO review record`
+          : `${id}: ${records.length} review record${records.length === 1 ? '' : 's'}, ${rows} row${rows === 1 ? '' : 's'}` +
+              (unreadable ? `, ${unreadable} block${unreadable === 1 ? '' : 's'} this version cannot read` : '')
+      );
+      if (briefIds.length === 0) out.push('  this card links no brief, so there are no criteria to review against');
+      for (const b of briefs) {
+        if (b.unreadable) {
+          out.push(`  ${b.brief}: ${b.unreadable}`);
+          continue;
+        }
+        out.push(
+          `  ${b.brief}: ${b.criteria} criteria — ${b.covered} reviewed, ${b.stale.length} stale, ` +
+            `${b.uncovered.length} not reviewed` +
+            (b.unevidenced.length ? `, ${b.unevidenced.length} reviewed with NO evidence` : '') +
+            (b.unattached ? `, ${b.unattached} row(s) attached to no criterion it still has` : '')
+        );
+        for (const item of b.items) {
+          if (item.state === 'uncovered') {
+            out.push(`    ${item.criterion}. not reviewed`);
+          } else if (item.state === 'stale') {
+            out.push(
+              `    ${item.criterion}. STALE — ${item.rows} row(s) exist, and the criterion's text changed after ` +
+                'they were written; none of them is a verdict about the text as it now stands'
+            );
+          } else {
+            const evidence = item.evidence.length
+              ? item.evidence.map((e) => `${e.type} ${e.class}`).join(', ')
+              : 'NO EVIDENCE';
+            out.push(
+              `    ${item.criterion}. ${item.verdict} (${evidence}) — record ${item.record}` +
+                (item.stale ? `, plus ${item.stale} superseded row(s) against older text` : '')
+            );
+          }
+        }
+      }
+      for (const brief of new Set(foreign)) {
+        out.push(`  rows written against ${brief}, which this card does not link`);
+      }
+      console.log(out.join('\n'));
+      break;
+    }
+
+    const criterionArg = (f.criterion || '').trim();
+    if (!criterionArg) dieUsage(cmd, '--criterion is required to write a row, e.g. --criterion 3');
+    if (!/^\d+$/.test(criterionArg))
+      dieUsage(cmd, `--criterion takes the criterion's number in the brief, not ${quote(f.criterion)}`);
+    const criterion = Number(criterionArg);
+    if (criterion < 1) dieUsage(cmd, 'the acceptance criteria of a brief are numbered from 1');
+    const verdict = (f.verdict || '').trim();
+    if (!verdict) dieUsage(cmd, `--verdict is required to write a row, one of: ${REVIEW_VERDICTS.join(', ')}`);
+    if (!REVIEW_VERDICTS.includes(verdict))
+      dieUsage(cmd, `--verdict must be one of ${REVIEW_VERDICTS.join(', ')}, not ${quote(verdict)}`);
+    // Required, and this is the one refusal in the command that is about the
+    // point of the card rather than about a shape: a row with no reasoning is
+    // the paragraph this record exists to replace.
+    if (f.reasoning === undefined)
+      dieUsage(cmd, '--reasoning is required: a verdict with no reasoning is the paragraph this record replaces');
+    const reasoning = (f.reasoning === '-' ? readStdinValue(cmd, '--reasoning') : f.reasoning).trim();
+    if (!reasoning) dieUsage(cmd, 'nothing to record: the reasoning is empty');
+    // Zero references is allowed and is RECORDED as such — that is the fail-closed
+    // half of this card. A decision reached with no evidence must be
+    // distinguishable from one reached with evidence, which needs it written
+    // down, not refused.
+    const evidence = (f.evidence || []).map(evidenceRef);
+
+    let written = null;
+    withUpdate((tasks) => {
+      const t = tasks.find((x) => x.id === id);
+      if (!t) failMissing(id);
+      const briefId = f.brief || (t.briefs.length === 1 ? t.briefs[0] : '');
+      if (!briefId)
+        fail(
+          t.briefs.length === 0
+            ? `${id} links no brief, so it has no acceptance criteria a row could attach to`
+            : `${id} links ${t.briefs.length} briefs (${t.briefs.join(', ')}), each with its own criteria; ` +
+                `say which one with --brief ${t.briefs[0]}`
+        );
+      if (!t.briefs.includes(briefId))
+        fail(`${id} does not link ${briefId} (it links: ${t.briefs.join(', ') || 'nothing'})`);
+      const file = findBriefFile(BRIEF_DIR, briefId) || fail(`brief ${briefId} has no file in ${rel(BRIEF_DIR)}`);
+      const criteria = extractCriteria(fs.readFileSync(file, 'utf8'));
+      if (criteria.length === 0)
+        fail(
+          `${rel(file)} lists no acceptance criteria: no "- [ ]" line under an ` +
+            '"Acceptance criteria" / "Критерии приёмки" heading'
+        );
+      if (criterion > criteria.length)
+        fail(`${briefId} lists ${criteria.length} acceptance criteria; there is no criterion ${criterion}`);
+      const last = lastReviewRecordNumber(t.description);
+      const row = buildReviewRow({
+        brief: briefId,
+        criterion,
+        // Computed from the brief, never typed. A hash a person could mistype
+        // would make an edit to the brief visible at random, which is worse than
+        // not making it visible at all.
+        hash: criterionHash(criteria[criterion - 1]),
+        verdict,
+        reasoning,
+        evidence,
+        reviewed: today(),
+      });
+      // A second review round opens a record of its own, and it does so because
+      // it was ASKED to: the number is never inferred from the rework count, so
+      // nothing about a card's history can silently move a row into a different
+      // record than the reviewer meant.
+      const number = 'new' in f ? last + 1 : last || 1;
+      t.description = appendReviewRow(t.description, number, row);
+      written = { number, row };
+    });
+
+    require('../server/insights.js').observeTaskFact(ROOT, 'review_criterion_recorded', id, {
+      reviewRecord: written.number,
+      criterion,
+      verdict,
+      evidenceReferences: written.row.evidence.length,
+    });
+
+    if (wantJson) {
+      console.log(
+        JSON.stringify(
+          {
+            card: id,
+            record: written.number,
+            ...written.row,
+            // Derived from the type, here as everywhere: the write never took a
+            // class and this line does not invent a way to.
+            evidence: written.row.evidence.map((e) => ({ ...e, class: EVIDENCE_CLASSES[e.type] })),
+          },
+          null,
+          2
+        )
+      );
+      break;
+    }
+    console.log(
+      `${id} += ### Review record ${written.number} · ${written.row.brief} criterion ${criterion}: ${verdict}` +
+        (evidence.length
+          ? ` (${evidence.map((e) => `${e.type} ${EVIDENCE_CLASSES[e.type]}`).join(', ')})`
+          : ' — NO EVIDENCE')
+    );
+    break;
+  }
+
+  case 'decision-record': {
+    const { flags: f } = parseArgs(cmd, rest);
+    const wantJson = 'json' in f;
+
+    // Which of the two things this call is. ANY of the four fields a record
+    // carries makes it a write, so a half-typed one — `--type approve` naming
+    // nobody — is refused as the write it was meant to be, instead of quietly
+    // printing a listing and exiting 0 as though a decision had gone in.
+    const writing = ['actor', 'type', 'reason', 'context'].some((flag) => flag in f);
+
+    let subject = null;
+    if ('subject' in f) {
+      try {
+        subject = parseSubject(f.subject);
+      } catch (e) {
+        dieUsage(cmd, e.message);
+      }
+    }
+
+    if (!writing) {
+      const { file, decisions, unreadable } = readDecisions(BACKLOG);
+      const rows = subject
+        ? decisions.filter((d) => d.subject && d.subject.kind === subject.kind && d.subject.id === subject.id)
+        : decisions;
+      if (wantJson) {
+        console.log(
+          JSON.stringify(
+            {
+              file: rel(file),
+              subject,
+              // `raw` goes out with each one on purpose: `foreign` names the
+              // keys a newer version wrote and this one cannot read, and `raw`
+              // is where their VALUES still are — the half a
+              // forward-compatibility promise is worthless without.
+              decisions: rows,
+              unreadable,
+            },
+            null,
+            2
+          )
+        );
+        break;
+      }
+      const out = [];
+      out.push(
+        rows.length === 0
+          ? `no decision is recorded${subject ? ` about ${subject.kind} ${subject.id}` : ''} in ${rel(file)}`
+          : `${rel(file)}: ${rows.length} decision${rows.length === 1 ? '' : 's'}` +
+              (subject ? ` about ${subject.kind} ${subject.id}` : '') +
+              (unreadable ? `, ${unreadable} block${unreadable === 1 ? '' : 's'} this version cannot read` : '')
+      );
+      // Every value here came out of a file and is on its way to a terminal, so
+      // it goes through the one sanitiser this project has for that (T-0436).
+      // A `type` outside the three reads as null and is printed as what it is —
+      // not a decision type — rather than as itself.
+      for (const d of rows) {
+        out.push(
+          `  ${d.recorded ? termSafe(d.recorded) : '(no timestamp)'}  ` +
+            `${d.type || 'NOT A DECISION TYPE'}  ` +
+            `${d.subject ? `${d.subject.kind} ${termSafe(d.subject.id)}` : '(no subject)'}  ` +
+            `by ${d.actor ? termSafe(d.actor) : 'NOBODY — the record names no actor'}` +
+            (d.reason ? `\n      reason: ${termSafe(d.reason)}` : '') +
+            (d.context ? `\n      context: ${termSafe(d.context)}` : '') +
+            (d.foreign.length ? `\n      fields this version does not know: ${d.foreign.map(termSafe).join(', ')}` : '')
+        );
+      }
+      console.log(out.join('\n'));
+      break;
+    }
+
+    if (!subject)
+      dieUsage(cmd, `--subject is required to record a decision, as <${SUBJECT_KINDS.join('|')}>:<id>`);
+    // The fields are validated — actor first, per buildDecisionRecord()'s own
+    // order — before the subject is checked against this board's own tasks
+    // below. An unnamed actor is the refusal this whole card exists for, and it
+    // must not be preempted by a complaint about a subject or a type that also
+    // happens to be wrong: a message about a missing task would send the reader
+    // off to fix the wrong thing and leave the anonymity. This call writes
+    // nothing — appendDecision() re-validates and writes the same fields once
+    // the subject is known to exist.
+    try {
+      buildDecisionRecord({ actor: f.actor, subject, type: f.type, reason: f.reason, context: f.context });
+    } catch (e) {
+      if (e.reason === 'invalid-decision') dieUsage(cmd, e.message);
+      die(e.message);
+    }
+    // A task id is this board's own namespace, so a decision about a task it does
+    // not have is a typo rather than a record, and it is refused before anything
+    // is written. Both files, because a closed card is exactly the one a person
+    // decides about after the fact. An ITEM id is deliberately NOT checked: it is
+    // producer-assigned and opaque here, and turning the board's vocabulary into
+    // a gate on the producer's is what the item contract already refuses to do.
+    if (subject.kind === 'task') {
+      if (!TASK_ID_RE.test(subject.id))
+        dieUsage(cmd, `${quote(subject.id)} is not a task id (expected T-NNNN)`);
+      const known =
+        readTasks().some((x) => x.id === subject.id) ||
+        readArchivedTasks(BACKLOG).some((x) => x.id === subject.id);
+      if (!known) die(`task ${subject.id} not found (looked in ${rel(BACKLOG)} and ${rel(ARCHIVE)})`);
+    }
+
+    // Nothing above this line and nothing below it touches doc/backlog.md: this
+    // command reads the backlog and writes only the decision store, so recording
+    // a decision cannot move a status and is not a second route by which one
+    // could move (TRACK-B.md §6, "no second lifecycle authority").
+    let written;
+    try {
+      written = appendDecision(BACKLOG, {
+        actor: f.actor,
+        subject,
+        type: f.type,
+        reason: f.reason,
+        context: f.context,
+      });
+    } catch (e) {
+      // Everything the builder refuses is about the CALL, so the usage line goes
+      // with it. A lock it could not get is about the state of the repository and
+      // prints the reason alone, as every other refusal of that kind does.
+      if (e.reason === 'invalid-decision') dieUsage(cmd, e.message);
+      die(e.message);
+    }
+
+    if (wantJson) {
+      console.log(JSON.stringify({ file: rel(written.file), decision: written.record }, null, 2));
+      break;
+    }
+    console.log(
+      `${rel(written.file)} += ${written.record.type} of ${written.record.subject.kind} ` +
+        `${written.record.subject.id} by ${written.record.actor}`
+    );
     break;
   }
 
@@ -1744,35 +2551,12 @@ switch (cmd) {
     parseArgs(cmd, rest);
     // Where the board is (T-0196) - a question with no answer before this: the
     // port comes from a scan, from PORT, or from the kernel with PORT=auto.
-    // It reads the trace through openBoards(), the same call the archive warning
-    // makes, rather than a reading of its own: two implementations of one
-    // liveness check drift apart silently (T-0171, runGit).
-    const { traced, untraced, dir, registry, registryError, since } = openBoards();
-    // An unreadable registry costs the second witness, so an empty answer below
-    // would be narrower than it looks.
-    if (registryError) console.error(`WARNING: session registry: ${registryError}`);
-    for (const board of traced) {
-      console.log(describeBoard(board));
-      console.log(`  (${rel(board.file)}).`);
-    }
-    for (const pid of untraced) {
-      console.log(`a board is running for this project: pid ${pid}, address unknown`);
-      console.log(`  (${rel(registry)} has a session it started still running;`);
-      console.log(`  it left no ${rel(dir)} entry, so it predates briefboard ${since} —`);
-      console.log('  such a board cannot say where it listens).');
-    }
-    // Printing nothing would be indistinguishable from a command that failed to
-    // look, and the one board neither witness can see has to be named.
-    if (!traced.length && !untraced.length) {
-      console.log(`no board is running for this project: no live entry in ${rel(dir)}, and no`);
-      console.log(`  session running either. Only a board older than briefboard ${since} could be open`);
-      console.log('  unseen — those left no entry.');
-    }
-    // What "this project" means, said rather than left to be inferred: the trace
-    // directory is what makes a board ours, and it is per project.
-    console.log(`  (this project is ${ROOT};`);
-    console.log(`  a board files its trace under the project it serves, so another project's`);
-    console.log(`  boards are in that project's ${rel(dir)} and are never listed here.)`);
+    // Since T-0326 the reading AND the rendering are boardStatusReport(), which
+    // `briefboard status` prints too: two commands rendering one registry from
+    // two code paths drift apart silently (T-0171, runGit).
+    const { lines, warnings } = boardStatus().boardStatusReport(ROOT);
+    for (const warning of warnings) console.error(warning);
+    for (const line of lines) console.log(line);
     break;
   }
 
@@ -1791,10 +2575,116 @@ switch (cmd) {
     }
     for (const s of sessions) {
       const started = localStamp(new Date(s.startedAt));
+      // How long the run took, which both ends of it were already recorded for
+      // and nothing computed (T-0344). PER SESSION here and totalled on the card:
+      // this view lists runs one per line, so it is the one place a single run's
+      // own figure is the answer to the question being asked.
+      //
+      // A session still going is measured up to now and says so with `+`, the
+      // same way the card's block marks a total that is only a total so far. It
+      // is a measurement and not a budget: nothing here warns, and no duration
+      // is too long.
+      const spent = `${sessionDuration(s)}${s.endedAt ? '' : '+'}`;
       console.log(
-        `${s.id}  ${String(s.status).padEnd(11)}  ${String(s.kind).padEnd(8)}  ${started}  ${s.logPath}`
+        `${s.id}  ${termSafe(s.status).padEnd(11)}  ${termSafe(s.kind).padEnd(8)}  ${started}  ${spent.padStart(8)}  ${termSafe(s.logPath)}`
       );
     }
+    break;
+  }
+
+  // The one command in this file whose author is a PERSON and not the code
+  // (T-0406). A record whose board pid is alive in somebody else's hands and
+  // whose identity token cannot say whose pins its task out of every dispatch
+  // for ever: `runningElsewhere()` answers "running", `stopSession()` finds no
+  // child and no record of its own, and every start refuses `already-running`.
+  // T-0386's rule — only a token that DISAGREES ends a record by itself — is not
+  // weakened here and must not be: what this adds is a different author, not a
+  // smarter guess. Someone who can see that no agent is running says so once,
+  // explicitly, and takes the responsibility the code declines to take.
+  case 'release-session': {
+    const { flags: f, positional } = parseArgs(cmd, rest);
+    const id = positional[0];
+    if (!id) dieUsage(cmd, 'release-session needs the task whose session record is released');
+    if (!TASK_ID_RE.test(id)) dieUsage(cmd, `${quote(id)} is not a task id (expected T-NNNN)`);
+    const wantJson = 'json' in f;
+    // The decision, the token and the write all happen inside the registry lock
+    // in server/sessions.js — never half of it here (T-0385, T-0411). --confirm
+    // is the only difference between the two calls, so what a person is shown is
+    // produced by the code that will act.
+    const { releaseSessionRecord } = require('../server/sessions.js');
+    const res = releaseSessionRecord(ROOT, id, { dryRun: !('confirm' in f) });
+    const doc = { ok: false, command: cmd, id, registry: rel(res.file), released: false };
+    if (res.subject) Object.assign(doc, { subject: res.subject });
+
+    if (res.reason === 'released') {
+      Object.assign(doc, { ok: true, reason: 'released', released: true, exit: 0 });
+      releaseEnd(
+        doc,
+        [
+          `${id} released: the record of board pid ${res.subject.board} is now interrupted ` +
+            `(${rel(res.file)}). Nothing was deleted — \`node tools/task.mjs sessions\` still shows the run.`,
+          ...releaseLines(res.subject),
+        ],
+        wantJson
+      );
+      break;
+    }
+    if (res.reason === 'would-release') {
+      // ok:false deliberately. The call did what it was told and the RECORD was
+      // not released, which is the only thing a caller of this command is
+      // asking about.
+      doc.reason = 'not-confirmed';
+      doc.exit = RELEASE_EXITS['not-confirmed'];
+      doc.hint = `if you can see that no agent is running for ${id}: node tools/task.mjs release-session ${id} --confirm`;
+      releaseEnd(
+        doc,
+        [
+          `${id} is pinned by a session record no code may end by itself, and NOTHING was written. ` +
+            'Read what it claims, then confirm it:',
+          ...releaseLines(res.subject),
+        ],
+        wantJson
+      );
+      break;
+    }
+    if (res.reason === 'board-alive') {
+      doc.reason = 'board-alive';
+      doc.exit = RELEASE_EXITS['board-alive'];
+      doc.hint = `stop the session from board pid ${res.subject.board}, which is the board that owns it.`;
+      releaseEnd(
+        doc,
+        [
+          `${id} is running on board pid ${res.subject.board}: its identity token AGREES, so that ` +
+            'board is the process holding the pid and the session is live. This is not the tool for ' +
+            'it, and nothing was written.',
+          ...releaseLines(res.subject),
+        ],
+        wantJson
+      );
+      break;
+    }
+    if (res.reason === 'no-record') {
+      doc.reason = 'no-record';
+      doc.exit = RELEASE_EXITS['no-record'];
+      doc.seen = res.seen;
+      // "It has already ended" and "no session ever ran here" are different
+      // answers to the person who came to unpin a task, and both are "nothing to
+      // release".
+      const past = res.seen.length
+        ? `${res.seen.length} record${res.seen.length === 1 ? '' : 's'} for it (${res.seen.join(', ')}), ` +
+          'none of them pinning it'
+        : 'no record of it at all';
+      releaseEnd(
+        doc,
+        [`${id} is pinned by no session record: ${rel(res.file)} holds ${past}. Nothing was released.`],
+        wantJson
+      );
+      break;
+    }
+    doc.reason = res.reason;
+    doc.exit = RELEASE_EXITS[res.reason] ?? RELEASE_EXITS['write-failed'];
+    doc.error = res.error || '';
+    releaseEnd(doc, [`${rel(res.file)}: ${res.error} — nothing was written.`], wantJson);
     break;
   }
 
@@ -1819,8 +2709,14 @@ switch (cmd) {
     // used to be told apart from a call that worked by neither the exit code nor
     // a single word — `task.mjs stauts T-0007 review` printed this same list and
     // exited 0, which in a script reads as the status having been set (T-0220).
-    const help =
-      'commands: add | status | priority | depends | labels | profile | brief | link | note | show | list | runnable | summary | start | review-start | rework | resume | archive | board | sessions | validate  (see the file header)';
+    // Derived from SPECS, not written out a second time beside it. A subcommand
+    // cannot be dispatched without a spec — every case block goes through
+    // parseArgs(name), which reads SPECS[name] — so the keys ARE the set of
+    // commands, and a line built from them cannot omit one. It was a literal
+    // string until T-0307, guarded by a test that compared it to a second
+    // hand-written list: two lists that go stale together leave the guard green,
+    // which is the accident T-0179 and T-0215 already were.
+    const help = `commands: ${Object.keys(SPECS).join(' | ')}  (see the file header)`;
     // `help` and its flag spellings are the same question as no command at all,
     // and refusing the one word every CLI answers would be a refusal of the kind
     // this task exists to remove. It is deliberately not in the list it prints:

@@ -42,6 +42,13 @@ function write(root, rel, text) {
   fs.writeFileSync(full, text);
 }
 
+// One accepted external item, with the maintainer's own path inside the
+// producer's statement - the same kind of content that leaked out of the
+// backlog archive in T-0212, arriving now through a second file (T-0485).
+const ITEMS_FIXTURE =
+  '# Items\n\n```json\n{\n  "received": "2026-08-28 15:40:28",\n' +
+  '  "item": { "producer": "ci", "statement": "C:\\\\Users\\\\someone\\\\scratch" }\n}\n```\n';
+
 // A repo shaped like this one: shipped files plus the dev-only task data.
 function makeRepo() {
   const root = fs.realpathSync(tempDir('briefboard-release-export-'));
@@ -56,6 +63,14 @@ function makeRepo() {
   write(root, 'doc/backlog.md', '# Backlog\n\n## T-0002 · Major · open task\n');
   write(root, 'doc/backlog-archive.md', '# Backlog archive\n\n## T-0001 · Major · closed task\n\nLogs: C:\\Users\\someone\\scratch\\\n');
   write(root, 'doc/brief/T-0001-01-thing.md', '# brief\n');
+  write(root, 'doc/items.md', ITEMS_FIXTURE);
+  write(root, 'doc/eval/acceptance-review-set.json', '[]\n');
+  write(root, 'doc/eval/answers/example.jsonl', '{}\n');
+  write(
+    root,
+    'doc/track/TRACK-B.md',
+    '# Track B\n\nNames the systems this project decided NOT to integrate.\n'
+  );
   write(root, '.gitignore', 'node_modules/\n');
 
   git(['init'], root);
@@ -87,7 +102,17 @@ describe('release-export: the public tree', () => {
     // Guard the fixture: the files below have to be IN the source repo and tracked,
     // or their absence downstream would prove nothing about the script.
     const tracked = git(['ls-files'], root).split('\n');
-    for (const rel of ['doc/backlog.md', 'doc/backlog-archive.md', 'doc/brief/T-0001-01-thing.md', 'RELEASING.md', 'tools/release-export.mjs']) {
+    for (const rel of [
+      'doc/backlog.md',
+      'doc/backlog-archive.md',
+      'doc/items.md',
+      'doc/eval/acceptance-review-set.json',
+      'doc/eval/answers/example.jsonl',
+      'doc/brief/T-0001-01-thing.md',
+      'doc/track/TRACK-B.md',
+      'RELEASING.md',
+      'tools/release-export.mjs',
+    ]) {
       assert.ok(tracked.includes(rel), `fixture is missing ${rel}`);
     }
 
@@ -96,7 +121,15 @@ describe('release-export: the public tree', () => {
 
     assert.ok(!has(outDir, 'doc/backlog.md'), 'the dev backlog reached the public tree');
     assert.ok(!has(outDir, 'doc/backlog-archive.md'), 'the dev backlog archive reached the public tree');
+    // Items accepted through the external contract are the producer's data and
+    // the maintainer's, in the same sense the backlog is (T-0485).
+    assert.ok(!has(outDir, 'doc/items.md'), 'the accepted external items reached the public tree');
+    assert.ok(!has(outDir, 'doc/eval'), 'maintainer evaluation data reached the public tree');
     assert.ok(!has(outDir, 'doc/brief/T-0001-01-thing.md'), 'a dev brief reached the public tree');
+    // A track specification is the maintainer's forward plan and names systems
+    // this project has decided not to integrate. It is dev data in the same sense
+    // the backlog is, and leaks the same way if nobody checks.
+    assert.ok(!has(outDir, 'doc/track/TRACK-B.md'), 'a track specification reached the public tree');
     assert.ok(!has(outDir, 'RELEASING.md'), 'the private release notes reached the public tree');
     assert.ok(!has(outDir, 'tools/release-export.mjs'), 'the export script reached the public tree');
 
@@ -105,6 +138,7 @@ describe('release-export: the public tree', () => {
     assert.ok(has(outDir, 'server/server.js'));
     assert.ok(has(outDir, 'doc/guide/guide.en.md'));
     assert.ok(has(outDir, 'doc/brief/.gitkeep'), 'the empty brief dir is not preserved');
+    assert.strictEqual(fs.readFileSync(path.join(outDir, 'doc/brief/.gitkeep'), 'utf8'), '\n');
   });
 
   it('seeds a .gitignore that keeps a public user\'s own tasks out of git', { skip: SKIP_NO_SCRIPT }, () => {
@@ -113,7 +147,7 @@ describe('release-export: the public tree', () => {
     assert.strictEqual(status, 0, out);
 
     const gi = fs.readFileSync(path.join(outDir, '.gitignore'), 'utf8').split(/\r?\n/);
-    for (const rule of ['doc/backlog.md', 'doc/backlog-archive.md', 'doc/brief/*', '!doc/brief/.gitkeep']) {
+    for (const rule of ['doc/backlog.md', 'doc/backlog-archive.md', 'doc/items.md', 'doc/brief/*', '!doc/brief/.gitkeep']) {
       assert.ok(gi.includes(rule), `.gitignore is missing the rule ${rule}`);
     }
     assert.ok(gi.includes('node_modules/'), 'the exported .gitignore lost its own rules');

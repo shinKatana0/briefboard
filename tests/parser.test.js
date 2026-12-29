@@ -42,6 +42,10 @@ const {
   stripWorkerReports,
   ANSWER_STATUSES,
   countReviewVerdicts,
+  reworkRound,
+  recordReviewExit,
+  restoreReviewExit,
+  parseReworked,
   dependencyCycles,
   findBriefFile,
   addTask,
@@ -136,6 +140,109 @@ describe('parseBacklog()', () => {
     assert.strictEqual(t.created, '2026-01-02 03:04:05');
     assert.strictEqual(t.closed, '2026-01-03 10:00:00');
     assert.deepStrictEqual(t.briefs, ['T-0011-01', 'T-0011-02']);
+  });
+
+  // T-0387. The two stamps were the only fields with no clamp at all: priority,
+  // status and type are enum-clamped, id/briefs/depends regex-clamped, labels
+  // normalized — and `created` went to the board's innerHTML as it was written.
+  describe('the two stamps are clamped, and what cannot be read is kept', () => {
+    const stamped = (created, closed) =>
+      parseBacklog(
+        ['## T-0001 · Major · A', '- type: feature', '- status: backlog', `- created: ${created}`, `- closed: ${closed}`, '']
+          .join('\n')
+      )[0];
+
+    it('a value that is not a date is not a date', () => {
+      const t = stamped('<img src=x onerror=1>', 'tomorrow');
+      assert.strictEqual(t.created, '');
+      assert.strictEqual(t.closed, '');
+    });
+
+    it('and the file keeps saying what it said', () => {
+      const t = stamped('<img src=x onerror=1>', 'tomorrow');
+      assert.deepStrictEqual(t.stampText, { created: '<img src=x onerror=1>', closed: 'tomorrow' });
+      const written = serializeBacklog([t]);
+      assert.ok(written.includes('- created: <img src=x onerror=1>'), written);
+      assert.ok(written.includes('- closed: tomorrow'), written);
+      // Not a one-way trip: a save reading its own output changes nothing. This
+      // is the T-0095 rule — a write must not destroy what it did not
+      // understand — and the stamp format has already changed once, so the
+      // value an older briefboard cannot read is not necessarily junk.
+      assert.deepStrictEqual(parseBacklog(written), [t]);
+    });
+
+    it('the date-only stamp older versions wrote is read, not discarded', () => {
+      const t = stamped('2026-01-01', '2026-01-02');
+      assert.strictEqual(t.created, '2026-01-01');
+      assert.strictEqual(t.closed, '2026-01-02');
+      assert.ok(!('stampText' in t), 'a readable stamp leaves no trace behind');
+    });
+
+    it('the "—" placeholder is the format saying "not closed", not a malformed date', () => {
+      const t = stamped('2026-01-01 00:00:00', '—');
+      assert.strictEqual(t.closed, '');
+      assert.ok(!('stampText' in t), '"—" is not something the parser failed to read');
+      assert.ok(serializeBacklog([t]).includes('- closed: —'));
+    });
+
+    // T-0409, a regression from the rule above: the kept text was written back
+    // unconditionally, so a card whose stamp this version cannot read discarded
+    // the date a writer had just assigned - `task.mjs status ... done`, POST
+    // /done and /cancel all at once, and the closing date is the only audit
+    // fact a finished card carries.
+    describe('a kept stamp is outranked by a value a writer set', () => {
+      const closedLine = (written) => written.split('\n').find((l) => l.startsWith('- closed:'));
+      const createdLine = (written) => written.split('\n').find((l) => l.startsWith('- created:'));
+
+      it('closing a card with an unreadable "- closed:" writes the closing date', () => {
+        const t = stamped('2026-01-01 00:00:00', 'yesterday');
+        assert.strictEqual(t.closed, '', 'precondition: the stamp is one the parser could not read');
+        t.status = 'done';
+        t.closed = '2026-08-26 12:00:00';
+        assert.strictEqual(closedLine(serializeBacklog([t])), '- closed: 2026-08-26 12:00:00');
+      });
+
+      it('the same for an unreadable "- created:"', () => {
+        const t = stamped('whenever', '—');
+        assert.strictEqual(t.created, '');
+        t.created = '2026-08-26 13:00:00';
+        assert.strictEqual(createdLine(serializeBacklog([t])), '- created: 2026-08-26 13:00:00');
+      });
+
+      it('the replaced text is gone, not merely outranked: it cannot come back on a later save', () => {
+        const t = stamped('2026-01-01 00:00:00', 'yesterday');
+        t.status = 'done';
+        t.closed = '2026-08-26 12:00:00';
+        serializeBacklog([t]);
+        assert.ok(!('stampText' in t), 'the text the writer replaced is not held on to');
+        assert.strictEqual(closedLine(serializeBacklog([t])), '- closed: 2026-08-26 12:00:00');
+        // And when the card is later reopened, the field is empty again - which
+        // is where held text would have reappeared, on a card that is not closed.
+        t.status = 'in_progress';
+        t.closed = '';
+        assert.strictEqual(closedLine(serializeBacklog([t])), '- closed: —');
+      });
+
+      it('a value nobody replaced is still the file\'s: serializing does not consume the kept text', () => {
+        const t = stamped('<img src=x onerror=1>', 'tomorrow');
+        serializeBacklog([t]);
+        assert.deepStrictEqual(
+          t.stampText,
+          { created: '<img src=x onerror=1>', closed: 'tomorrow' },
+          'a save that replaced nothing must leave the kept text where it was'
+        );
+        assert.strictEqual(closedLine(serializeBacklog([t])), '- closed: tomorrow');
+      });
+
+      it('one replaced stamp does not take the other one with it', () => {
+        const t = stamped('whenever', 'tomorrow');
+        t.closed = '2026-08-26 12:00:00';
+        const written = serializeBacklog([t]);
+        assert.strictEqual(closedLine(written), '- closed: 2026-08-26 12:00:00');
+        assert.strictEqual(createdLine(written), '- created: whenever');
+        assert.deepStrictEqual(t.stampText, { created: 'whenever' });
+      });
+    });
   });
 
   it('defaults unknown priority to Medium (HEADER_RE only recognizes the 5 named priorities as a ' +
@@ -716,6 +823,9 @@ describe('escaping field-lookalike lines at the start of a description (T-0080)'
     labels: [],
     depends: [],
     profile: '',
+    // Never sent back to review, and never recorded as such: the round-trip has
+    // to preserve that difference too (T-0348).
+    reworked: null,
     extra: {},
   };
 
@@ -820,7 +930,7 @@ const file = (fieldLines, description = 'Description.') =>
   '\n';
 
 describe('unknown fields survive a read-write cycle (T-0095)', () => {
-  it('KNOWN_FIELDS names exactly the eight fields the format defines', () => {
+  it('KNOWN_FIELDS names exactly the nine fields the format defines', () => {
     assert.deepStrictEqual(KNOWN_FIELDS, [
       'type',
       'status',
@@ -830,7 +940,68 @@ describe('unknown fields survive a read-write cycle (T-0095)', () => {
       'labels',
       'depends',
       'profile',
+      'reworked',
     ]);
+  });
+
+  // T-0348. The field is optional and its ABSENCE is meaningful, so the two
+  // things asserted here are that a file without it is not rewritten to have it,
+  // and that a recorded `0` survives — a falsy check in the serializer would drop
+  // exactly the stamp that says "accepted first time".
+  describe('the reworked field round-trips (T-0348)', () => {
+    const base = {
+      id: 'T-0007',
+      priority: 'Major',
+      title: 'Host task',
+      type: 'feature',
+      status: 'ready',
+      created: '2026-01-01 00:00:00',
+      closed: '',
+      briefs: ['T-0007-01'],
+      labels: [],
+      depends: [],
+      profile: '',
+      extra: {},
+      description: '',
+    };
+
+    it('a backlog that never recorded it is written back without the line', () => {
+      const out = serializeBacklog([{ ...base, reworked: null }], PREAMBLE);
+      assert.ok(!out.includes('- reworked'), `an unrecorded task must gain no line:\n${out}`);
+      assert.strictEqual(parseBacklog(out)[0].reworked, null, 'and reads back as unrecorded');
+    });
+
+    it('a recorded zero is written and read back as zero, not as absent', () => {
+      const out = serializeBacklog([{ ...base, reworked: 0 }], PREAMBLE);
+      assert.match(out, /^- reworked: 0$/m, `the stamp must survive serialization:\n${out}`);
+      assert.strictEqual(parseBacklog(out)[0].reworked, 0);
+    });
+
+    it('a count above zero round-trips', () => {
+      const out = serializeBacklog([{ ...base, reworked: 3 }], PREAMBLE);
+      assert.match(out, /^- reworked: 3$/m);
+      assert.strictEqual(parseBacklog(out)[0].reworked, 3);
+    });
+
+    // It is a KNOWN field, so it must not also be collected into `extra` — that
+    // would write the line twice on the next save.
+    it('it is a known field, not an unknown one kept verbatim', () => {
+      const [t] = parseBacklog(file(['- reworked: 2']));
+      assert.strictEqual(t.reworked, 2);
+      assert.deepStrictEqual(t.extra, {}, 'a known field must not also land in extra');
+      const out = serializeBacklog([t], PREAMBLE);
+      assert.strictEqual(
+        (out.match(/^- reworked:/gm) || []).length,
+        1,
+        `the line must be written exactly once:\n${out}`
+      );
+    });
+
+    it('a line this version cannot read does not become a round', () => {
+      const [t] = parseBacklog(file(['- reworked: soon']));
+      assert.strictEqual(t.reworked, null);
+      assert.strictEqual(reworkRound(t), 1, 'an unreadable count falls back, it does not crash');
+    });
   });
 
   it('collects fields this version does not know into extra, in file order', () => {
@@ -1636,6 +1807,231 @@ describe('awaitsAnswer() (T-0083)', () => {
       countReviewVerdicts(REVIEW_VERDICT_HEADING + '\nno\n\n' + REVIEW_VERDICT_HEADING + '\nyes'),
       2
     );
+  });
+
+  // T-0343. The number `rework` has always answered with, now read everywhere.
+  // Its two halves are asserted apart: what counts a round, and what does not.
+  describe('reworkRound() (T-0343)', () => {
+    const verdict = REVIEW_VERDICT_HEADING;
+    const task = (status, description) => ({ id: 'T-0007', status, description });
+
+    it('a task nobody has reviewed is on round 1, whatever status it is in', () => {
+      for (const status of ['backlog', 'open', 'ready', 'in_progress', 'review', 'done', 'cancelled']) {
+        assert.strictEqual(reworkRound(task(status, 'Just refined.')), 1, status);
+      }
+      assert.strictEqual(reworkRound(task('ready', '')), 1);
+      assert.strictEqual(reworkRound(task('ready', undefined)), 1);
+      assert.strictEqual(reworkRound(null), 1, 'no task at all is not a crash');
+    });
+
+    // The direction the card is really about: a verdict was written and the work
+    // went on, so a second round began.
+    it('a verdict on a task still in work is a round that has begun', () => {
+      assert.strictEqual(reworkRound(task('in_progress', 'Work.\n\n' + verdict + '\nBack it goes.')), 2);
+      assert.strictEqual(
+        reworkRound(task('in_progress', verdict + '\none\n\n' + verdict + '\ntwo')),
+        3,
+        'two verdicts and the work still open is the third round'
+      );
+    });
+
+    // The half a plain `verdicts + 1` gets wrong, and the reason this function
+    // reads the status at all. The verdict that CLOSED a card ended its round; it
+    // did not begin another, and counting it marks every card ever accepted.
+    it('the verdict that closed a task is not a new round', () => {
+      const accepted = 'Work.\n\n' + verdict + '\nAccepted and merged.';
+      assert.strictEqual(reworkRound(task('done', accepted)), 1);
+      assert.strictEqual(reworkRound(task('cancelled', accepted)), 1);
+      // ... and the same description before it was closed IS a second round,
+      // which is what proves the status is what moved the number.
+      assert.strictEqual(reworkRound(task('in_progress', accepted)), 2);
+    });
+
+    it('a task sent back once and then accepted is on round 2, not 3', () => {
+      const twice = verdict + '\nBack it goes.\n\n' + verdict + '\nAccepted.';
+      assert.strictEqual(reworkRound(task('done', twice)), 2);
+    });
+
+    // Both directions in one test, as the brief asked. `rework` follows a
+    // verdict, so it begins a round; `resume` follows nothing that was judged, so
+    // it must not move the number — and it does not, because it writes no verdict
+    // for the count to see. The two cases below differ ONLY in that.
+    it('rework increments the round and resume does not (T-0329, T-0333)', () => {
+      const reviewed = task('review', 'Work.\n\n' + verdict + '\nBack it goes.');
+      assert.strictEqual(reworkRound(reviewed), 2, 'the verdict is in: the next round is the second');
+
+      // What `rework` does: the status moves to in_progress and the description
+      // is untouched. The round it reported stands.
+      const reworked = task('in_progress', reviewed.description);
+      assert.strictEqual(reworkRound(reworked), 2);
+
+      // What `resume` does: it writes NO status and NO verdict (T-0333). A card
+      // whose session died and was resumed is byte-identical to the card before
+      // it, so the round cannot have moved.
+      const beforeResume = task('in_progress', 'Work, and the session died.');
+      const afterResume = task('in_progress', beforeResume.description);
+      assert.strictEqual(reworkRound(beforeResume), 1);
+      assert.strictEqual(reworkRound(afterResume), reworkRound(beforeResume));
+      // And a resumed card that HAD been reworked keeps the round it was on,
+      // rather than gaining one for being resumed.
+      assert.strictEqual(reworkRound(task('in_progress', reviewed.description)), 2);
+    });
+
+    // The line rule is countReviewVerdicts()'s, and this must not acquire a
+    // second one: a heading quoted inside a sentence is talking about the
+    // protocol, not invoking it.
+    it('a heading named inside a sentence begins no round', () => {
+      assert.strictEqual(
+        reworkRound(task('in_progress', 'The session appends ### Review verdict when it is done.')),
+        1
+      );
+    });
+
+    // ---------- the recorded count (T-0348) ----------
+    //
+    // The mistake this half guards is a REAL one off this backlog: T-0285 and
+    // T-0296 each carry a second `### Review verdict` heading that is an
+    // addendum — a correction of record and a held-over test result — with the
+    // card never going back to a worker. Counting headings called both of them
+    // reworked. The tests below are written against exactly that shape.
+    describe('the recorded review exit (T-0348)', () => {
+      // The shape of T-0285/T-0296: accepted on the first review, and then the
+      // verdict amended in place under a second heading of the same name.
+      const amended = verdict + '\nAccepted and merged.\n\n' + verdict + '\nCorrection: the branch was already in main.';
+
+      it('an amended verdict on a card that recorded its exit is NOT a second round', () => {
+        const recorded = { ...task('done', amended), reworked: 0 };
+        assert.strictEqual(
+          countReviewVerdicts(recorded.description),
+          2,
+          'the fixture really does carry two verdict headings — otherwise this test proves nothing'
+        );
+        assert.strictEqual(reworkRound(recorded), 1);
+      });
+
+      // The other direction, so the test above cannot pass by the record being
+      // ignored altogether: the SAME two-heading description with a rework
+      // recorded reads as round 2.
+      it('the same description with a rework recorded is a second round', () => {
+        assert.strictEqual(reworkRound({ ...task('done', amended), reworked: 1 }), 2);
+        assert.strictEqual(reworkRound({ ...task('in_progress', amended), reworked: 2 }), 3);
+      });
+
+      // And the status stops mattering once the fact is written down, which is
+      // the whole reason the arithmetic gets simpler rather than more clever.
+      it('a recorded count answers the same in every status', () => {
+        for (const status of ['in_progress', 'review', 'done', 'cancelled']) {
+          assert.strictEqual(reworkRound({ ...task(status, amended), reworked: 1 }), 2, status);
+        }
+      });
+
+      // The compatibility half: a card that closed before this field existed has
+      // nothing recorded, and must keep reading exactly as it did.
+      it('a card with no record falls back to counting verdicts', () => {
+        assert.strictEqual(reworkRound({ ...task('done', amended), reworked: null }), 2);
+        assert.strictEqual(reworkRound(task('done', amended)), 2, 'an absent field reads as absent');
+      });
+
+      // null and 0 are different facts, and this is the assertion that keeps
+      // them different: same description, same status, different answer.
+      it('reworked: 0 and reworked: null are not the same statement', () => {
+        assert.notStrictEqual(
+          reworkRound({ ...task('done', amended), reworked: 0 }),
+          reworkRound({ ...task('done', amended), reworked: null })
+        );
+      });
+
+      it('an unusable recorded value is ignored rather than trusted', () => {
+        for (const bad of [-1, 1.5, NaN, '2', Infinity]) {
+          assert.strictEqual(
+            reworkRound({ ...task('done', amended), reworked: bad }),
+            2,
+            `${String(bad)} must fall back, not be believed`
+          );
+        }
+      });
+    });
+
+    describe('recordReviewExit() / restoreReviewExit() (T-0348)', () => {
+      it('a rework adds one, and every other exit stamps the count it leaves with', () => {
+        const back = { status: 'review', reworked: null };
+        recordReviewExit(back, 'in_progress');
+        assert.strictEqual(back.reworked, 1);
+
+        const accepted = { status: 'review', reworked: null };
+        recordReviewExit(accepted, 'done');
+        assert.strictEqual(accepted.reworked, 0, 'accepted first time is a statement, not an absence');
+
+        const dropped = { status: 'review', reworked: null };
+        recordReviewExit(dropped, 'cancelled');
+        assert.strictEqual(dropped.reworked, 0);
+      });
+
+      it('a second rework adds a second round', () => {
+        const t = { status: 'review', reworked: 1 };
+        recordReviewExit(t, 'in_progress');
+        assert.strictEqual(t.reworked, 2);
+      });
+
+      // The guard that keeps this callable exactly once per transition: it is
+      // called with the task still in `review`, so anything else is a caller
+      // that moved the status first, and must not be counted.
+      it('nothing is recorded for a task that is not in review', () => {
+        for (const status of ['ready', 'in_progress', 'done', 'open']) {
+          const t = { status, reworked: null };
+          recordReviewExit(t, 'in_progress');
+          assert.strictEqual(t.reworked, null, status);
+        }
+        const staying = { status: 'review', reworked: null };
+        recordReviewExit(staying, 'review');
+        assert.strictEqual(staying.reworked, null, 'review -> review is not an exit');
+        assert.doesNotThrow(() => recordReviewExit(null, 'done'));
+      });
+
+      // The rollback restores the captured value rather than subtracting one,
+      // and this is the case that forces it: a card that had never been stamped
+      // must go back to having NO line. Subtracting one from the fresh `1`
+      // leaves `0`, which is a line and a statement — and a refused dispatch has
+      // to leave the file byte-identical (the server suite asserts exactly that).
+      it('a rolled-back dispatch restores what the card carried, including nothing', () => {
+        const fresh = { status: 'review', reworked: null };
+        const before = fresh.reworked;
+        recordReviewExit(fresh, 'in_progress');
+        assert.strictEqual(fresh.reworked, 1);
+        restoreReviewExit(fresh, before);
+        assert.strictEqual(fresh.reworked, null, 'an unstamped card gains no line from a refused dispatch');
+
+        const seasoned = { status: 'review', reworked: 2 };
+        const had = seasoned.reworked;
+        recordReviewExit(seasoned, 'in_progress');
+        assert.strictEqual(seasoned.reworked, 3);
+        restoreReviewExit(seasoned, had);
+        assert.strictEqual(seasoned.reworked, 2, 'and a stamped one keeps the rounds it did go through');
+      });
+
+      it('an unusable captured value restores to nothing rather than to zero', () => {
+        for (const bad of [undefined, -1, 1.5, '2', NaN]) {
+          const t = { status: 'review', reworked: 1 };
+          restoreReviewExit(t, bad);
+          assert.strictEqual(t.reworked, null, String(bad));
+        }
+        assert.doesNotThrow(() => restoreReviewExit(null, 0));
+      });
+    });
+
+    describe('parseReworked() (T-0348)', () => {
+      it('reads a non-negative integer and nothing else', () => {
+        assert.strictEqual(parseReworked('0'), 0);
+        assert.strictEqual(parseReworked('3'), 3);
+        assert.strictEqual(parseReworked(' 2 '), 2);
+      });
+
+      it('anything it cannot read is null, never 0', () => {
+        for (const bad of ['', '-1', '1.5', 'two', 'null', undefined, null, '1e3', '0x2']) {
+          assert.strictEqual(parseReworked(bad), null, JSON.stringify(bad));
+        }
+      });
+    });
   });
 
   it('reads back from a real backlog file through parseBacklog()', () => {

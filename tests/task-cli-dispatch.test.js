@@ -23,7 +23,7 @@ const path = require('node:path');
 const http = require('node:http');
 const { spawn, spawnSync } = require('node:child_process');
 const { fetch, SESSION_START_TIMEOUT_MS } = require('./helpers/bounded.js');
-const { TRACE_VERSION } = require('../server/trace.js');
+const { TRACE_VERSION, tracePathFor } = require('../server/trace.js');
 const { waitFor, SPAWN_WAIT_BUDGET_MS } = require('./helpers/wait.js');
 const { readJson, answerOf } = require('./helpers/response.js');
 const { startBoard } = require('./helpers/board.js');
@@ -54,11 +54,17 @@ describe('task.mjs start and review-start (T-0319, T-0320)', () => {
   const boards = [];
   const strays = [];
   const closers = [];
+  const handWritten = [];
 
   afterEach(async () => {
     while (boards.length) await boards.pop().stop();
     while (closers.length) await closers.pop()();
     for (const child of strays.splice(0)) child.kill();
+    // The registry is one directory for the machine since T-0375, and this file
+    // shares it with the real boards a `before()` keeps up across several tests.
+    // So what is cleared is exactly what was written by hand — clearing the
+    // directory would take the entry of a board that is still running with it.
+    for (const file of handWritten.splice(0)) fs.rmSync(file, { force: true });
   });
 
   // spawnSync has no deadline of its own, and `start` legitimately waits for the
@@ -74,11 +80,15 @@ describe('task.mjs start and review-start (T-0319, T-0320)', () => {
     });
   }
 
-  // The same call, driven asynchronously. Needed by exactly one test: its board
-  // is an http server inside THIS process, and spawnSync blocks this process's
-  // event loop — so the request would never be answered and the CLI would sit
-  // there until its own deadline. Every other test's board is a separate process
-  // and does not care.
+  // The same call, driven asynchronously. Needed by the two cases whose board is
+  // an http server inside THIS process (fakeBoard below): spawnSync blocks this
+  // process's event loop, so the request would never be answered and the CLI
+  // would sit there until its own deadline. Every other test's board is a
+  // separate process and does not care.
+  //
+  // Since T-0356 runStart() is refused outright while a fakeBoard listens, so
+  // this is no longer a thing to remember — but it is still the way out, and the
+  // refusal names it.
   function runStartAsync(root, args) {
     return new Promise((resolve, reject) => {
       const child = spawn(process.execPath, [CLI_PATH, ...args], {
@@ -158,10 +168,11 @@ describe('task.mjs start and review-start (T-0319, T-0320)', () => {
   // asked for: two of them at once, one with no address, one answering what a
   // board never answers.
   function writeTrace(root, pid, over = {}) {
-    const dir = path.join(root, '.briefboard', 'boards');
-    fs.mkdirSync(dir, { recursive: true });
+    const file = tracePathFor(pid);
+    handWritten.push(file);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(
-      path.join(dir, `${pid}.json`),
+      file,
       JSON.stringify({
         trace: TRACE_VERSION,
         pid,
@@ -369,6 +380,142 @@ describe('task.mjs start and review-start (T-0319, T-0320)', () => {
       assert.strictEqual(doc.exit, res.status);
       assert.match(doc.error, new RegExp(blocker), 'a blocked start names what is holding it');
       assert.strictEqual(bytes(root), before, 'a refused start writes nothing');
+    });
+  });
+
+  // ---------- the coupling that must not come back (T-0323) ----------
+  //
+  // This CLI used to tell /start's two 409s apart with
+  // `/unfinished dependencies/i` against the server's own English, because the
+  // endpoint sent `{error}` and nothing else. Rewording one sentence in
+  // server/server.js would then have turned `blocked` (exit 8) into `bad-status`
+  // (exit 7) — silently, with every test in this file still green, because none
+  // of them pinned the wording.
+  //
+  // The board here is a FAKE one answering deliberately reworded prose: a real
+  // board cannot be asked to phrase its refusal differently, and rewriting
+  // server/server.js from a test to find out would leave a modified source
+  // behind if the run died in the middle. What is under test is the CLI's
+  // classification, and that is entirely a function of the answer it receives.
+  //
+  // The reasons the REAL endpoints send are pinned in
+  // tests/worker-session-api.test.js and tests/review-session-api.test.js; these
+  // two halves together are what close the loop.
+  describe('the exit code comes from `reason`, never from the message (T-0323)', () => {
+    // Nothing here resembles what the board actually says, and one of them says
+    // the opposite of its own class on purpose (see below).
+    const REWORDED = [
+      {
+        what: 'a dependency gate worded nothing like the original',
+        reason: 'blocked',
+        error: 'T-0007 has prerequisites that are still open; finish them first',
+        exit: 8,
+      },
+      {
+        what: 'a status gate worded nothing like the original',
+        reason: 'bad-status',
+        error: 'T-0007 is not in a state this action can be performed from',
+        exit: 7,
+      },
+      {
+        // The one that would have caught the old implementation red-handed. The
+        // prose says "unfinished dependencies" and the class says `bad-status`:
+        // matching the message gives 8, reading the field gives 7. A test that
+        // only reworded the blocked message would still pass on code that read
+        // the message, because the regexp would simply stop matching and fall
+        // through to `bad-status` — which is the right answer for the wrong
+        // reason. This one cannot pass by accident.
+        what: 'a message contradicting its own class, where only the field is right',
+        reason: 'bad-status',
+        error: 'cannot start T-0007: unfinished dependencies: T-0001 (ready)',
+        exit: 7,
+      },
+      {
+        // And the mirror of it, so neither direction can be satisfied by a
+        // constant: the class says `blocked` while the prose says nothing of
+        // the sort.
+        what: 'a blocked refusal whose message never mentions dependencies',
+        reason: 'blocked',
+        error: 'task is not ready, it cannot be started from the UI',
+        exit: 8,
+      },
+    ];
+
+    for (const c of REWORDED) {
+      it(`${c.what} still exits ${c.exit}`, async () => {
+        const root = makeTmpRoot();
+        const id = readyTask(root);
+        const before = bytes(root);
+        // A board the CLI can reach and then be refused BY: it looks for the
+        // board with a GET /api/board before it posts anything, so a fake that
+        // answered 409 to everything would be classified `board-error` and this
+        // test would pass on a code path that never reaches classifyRefusal().
+        const port = await fakeBoard((req, res) => {
+          //
+          // The meta has to say a worker session IS configured, too: with
+          // `sessions.worker` false the CLI declines with `not-configured` (exit
+          // 5) before it posts, which is a refusal it makes on its own and not
+          // the one under test here.
+          if (req.method === 'GET' && req.url.startsWith('/api/board')) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                tasks: [],
+                project: { name: 'fake' },
+                sessions: {
+                  enabled: true,
+                  worker: true,
+                  orchestrator: true,
+                  profiles: [],
+                  profileUsedBy: { briefing: false, worker: false, orchestrator: false },
+                },
+              })
+            );
+            return;
+          }
+          res.writeHead(409, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: c.error, reason: c.reason }));
+        });
+        writeTrace(root, process.pid, { port });
+
+        const res = await runStartAsync(root, ['start', id, '--json']);
+        const doc = onlyDocument(res);
+
+        assert.strictEqual(res.status, c.exit, res.stdout);
+        assert.strictEqual(doc.reason, c.reason);
+        assert.strictEqual(doc.exit, res.status, 'the exit code and the document must agree');
+        // The server's words are passed on untouched — they are for the person
+        // reading, and the CLI has simply stopped deciding anything by them.
+        assert.strictEqual(doc.error, c.error);
+        assert.strictEqual(bytes(root), before, 'a refused start writes nothing');
+      });
+    }
+
+    // The classifier itself, read as source. The cases above prove it gets
+    // today's four answers right; this proves it has no way to get them right by
+    // reading prose, which is the mistake that can be reintroduced BESIDE working
+    // code without any of them going red.
+    //
+    // Scoped to the one function on purpose. The CLI legitimately writes its own
+    // refusal messages elsewhere — `cannot start ... unfinished dependencies ...
+    // (for manual override: --force)` is its own sentence for its own `--force`
+    // gate — so a file-wide grep for that phrase fails on correct code. What must
+    // not exist is a match against what the SERVER said.
+    it('classifyRefusal() reads no message and holds no pattern', () => {
+      const source = fs.readFileSync(CLI_PATH, 'utf8');
+      const start = source.indexOf('function classifyRefusal(');
+      assert.notStrictEqual(start, -1, 'classifyRefusal() was renamed; update this test');
+      const body = source.slice(start, source.indexOf('\n}', start));
+      const code = body.replace(/^\s*\/\/.*$/gm, '');
+
+      // The server's words reach this function only in res.body.error / res.text.
+      // Touching either is the coupling, whatever is then done with it.
+      assert.doesNotMatch(code, /\.error\b/, 'the classifier is reading the server message again');
+      assert.doesNotMatch(code, /res\.text/, 'the classifier is reading the server message again');
+      // And no pattern to match one with. A regexp literal in here has no other
+      // possible subject: the only strings in scope are the answer's.
+      assert.doesNotMatch(code, /\/[^/\s][^\n]*\/[gimsuy]*\.test\(/, 'a regexp match is back');
+      assert.doesNotMatch(code, /unfinished dependencies/i, 'the dependency-gate prose match is back');
     });
   });
 

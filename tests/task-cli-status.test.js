@@ -20,7 +20,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { parseBacklog, STATUSES } = require('../server/parser.js');
+const { parseBacklog, STATUSES, REVIEW_VERDICT_HEADING } = require('../server/parser.js');
 const {
   CLI_PATH,
   runCli,
@@ -136,13 +136,104 @@ describe('task.mjs status', () => {
     assert.strictEqual(fs.readFileSync(backlogPath(root), 'utf8'), before);
   });
 
-  it('allows a same-status no-op transition (X -> X)', () => {
+  // T-0391. A same-status write must touch nothing. What used to stand here was
+  // `backlog -> backlog`, the one status where `closed` is '' on both sides - so
+  // it asserted the no-op in the only case where the bug could not show, and
+  // could not fail. These cover the statuses where `closed` is written.
+  //
+  // Why the stamp is doctored to an older date instead of running `done` twice
+  // and comparing: today() has second granularity, so two calls in the same
+  // second write the same string and an overwrite is invisible. A card closed on
+  // an earlier day is what actually loses information, and it is what a retry
+  // after a lock timeout meets.
+  const OLD_STAMP = '2020-01-02 03:04:05';
+
+  // Rewrite the one task's closing stamp in place, in the shape the CLI writes
+  // it, so that re-serializing the file cannot change a byte by itself.
+  function setClosed(root, stamp) {
+    const file = backlogPath(root);
+    const text = fs.readFileSync(file, 'utf8');
+    const patched = text.replace(/^- closed: .*$/m, `- closed: ${stamp}`);
+    assert.notStrictEqual(patched, text, 'fixture found no closed stamp to rewrite');
+    fs.writeFileSync(file, patched);
+    assert.strictEqual(readTasks(root)[0].closed, stamp);
+  }
+
+  function walkTo(root, id, target) {
+    for (const s of ['open', 'ready', 'in_progress', 'review', 'done']) {
+      const res = runCli(root, ['status', id, s]);
+      assert.strictEqual(res.status, 0, `transition to ${s} failed: ${res.stderr}`);
+      if (s === target) return;
+    }
+  }
+
+  // The whole file, not just the one field: a no-op that leaves `closed` alone
+  // but bumps `reworked`, or rewrites anything else on the card, is still a
+  // write nobody asked for.
+  function assertNoOp(root, id, status, res, before) {
+    assert.strictEqual(res.status, 0, res.stderr);
+    assert.match(res.stdout, new RegExp(`${id} already ${status} \\(unchanged\\)`));
+    assert.doesNotMatch(res.stdout, new RegExp(`${id} -> ${status}`), 'a no-op must not announce a transition');
+    assert.strictEqual(readTasks(root)[0].status, status);
+    assert.strictEqual(fs.readFileSync(backlogPath(root), 'utf8'), before, 'backlog.md was rewritten by a no-op');
+  }
+
+  it('re-issuing done on a done card keeps the closing stamp it already had', () => {
+    const root = makeTmpRoot();
+    const id = add(root, ['--title', 'Closed last week']);
+    addBrief(root, id, 'brief');
+    walkTo(root, id, 'done');
+    setClosed(root, OLD_STAMP);
+    const before = fs.readFileSync(backlogPath(root), 'utf8');
+
+    const res = runCli(root, ['status', id, 'done']); // the retry after a lock timeout
+    assertNoOp(root, id, 'done', res, before);
+    assert.strictEqual(readTasks(root)[0].closed, OLD_STAMP, 'the closing date was overwritten with today');
+  });
+
+  it('re-issuing cancelled on a cancelled card keeps the closing stamp it already had', () => {
+    const root = makeTmpRoot();
+    const id = add(root, ['--title', 'Dropped last week']);
+    assert.strictEqual(runCli(root, ['status', id, 'cancelled']).status, 0); // backlog -> cancelled is legal
+    setClosed(root, OLD_STAMP);
+    const before = fs.readFileSync(backlogPath(root), 'utf8');
+
+    const res = runCli(root, ['status', id, 'cancelled']);
+    assertNoOp(root, id, 'cancelled', res, before);
+    assert.strictEqual(readTasks(root)[0].closed, OLD_STAMP, 'the closing date was overwritten with today');
+  });
+
+  it('a same-status write in an open status touches nothing and says so', () => {
     const root = makeTmpRoot();
     const id = add(root, ['--title', 'Idempotent']);
-    const res = runCli(root, ['status', id, 'backlog']); // already backlog
-    assert.strictEqual(res.status, 0, res.stderr);
-    assert.match(res.stdout, new RegExp(`${id} -> backlog`));
-    assert.strictEqual(readTasks(root)[0].status, 'backlog');
+    addBrief(root, id, 'brief');
+
+    for (const status of ['backlog', 'in_progress']) {
+      if (status !== 'backlog') walkTo(root, id, status);
+      const before = fs.readFileSync(backlogPath(root), 'utf8');
+      const res = runCli(root, ['status', id, status]);
+      assertNoOp(root, id, status, res, before);
+      assert.strictEqual(readTasks(root)[0].closed, '', `${status} is not a closing status`);
+    }
+  });
+
+  // The card's third question, answered in tools/task.mjs: --force means "bypass
+  // the lifecycle graph", a same-status write crosses no edge of that graph, and
+  // the only date --force could write is today's - which is not the date anybody
+  // correcting a wrong stamp has in mind. A wrong `- closed:` line is edited
+  // where it lives.
+  it('--force does not re-close an already-closed card', () => {
+    const root = makeTmpRoot();
+    const id = add(root, ['--title', 'Forced retry']);
+    addBrief(root, id, 'brief');
+    walkTo(root, id, 'done');
+    setClosed(root, OLD_STAMP);
+    const before = fs.readFileSync(backlogPath(root), 'utf8');
+
+    const res = runCli(root, ['status', id, 'done', '--force']);
+    assertNoOp(root, id, 'done', res, before);
+    assert.strictEqual(readTasks(root)[0].closed, OLD_STAMP);
+    assert.doesNotMatch(res.stderr, /WARNING/, 'nothing was forced: there is no transition here');
   });
 
   it('--force allows an illegal transition and prints a WARNING to stderr', () => {
@@ -443,5 +534,93 @@ describe('task.mjs status — dependency gate (T-0087)', () => {
     const root = makeTmpRoot();
     const id = readyTask(root, 'Independent');
     assert.strictEqual(runCli(root, ['status', id, 'in_progress']).status, 0);
+  });
+});
+
+// T-0348. `status` is the OTHER way a card leaves review — the board's /rework
+// and /done are covered in tests/server.test.js — and a record kept by only one
+// of the two paths is a record nobody can read. These run the real CLI against a
+// real backlog file, so what is asserted is the line on disk.
+describe('task.mjs status — the review exit is recorded (T-0348)', () => {
+  // A card walked as far as `review`, with a verdict written on it the way a
+  // reviewer would.
+  function reviewedTask(root, title) {
+    const id = add(root, ['--title', title]);
+    addBrief(root, id, 'brief');
+    for (const s of ['open', 'ready', 'in_progress', 'review']) runCli(root, ['status', id, s]);
+    runCli(root, ['note', id, '--section', 'Review verdict', '--text', 'Back it goes.']);
+    return id;
+  }
+
+  it('review -> in_progress writes the round down', () => {
+    const root = makeTmpRoot();
+    const id = reviewedTask(root, 'Sent back');
+    assert.strictEqual(readTasks(root)[0].reworked, null, 'nothing recorded before it moves');
+
+    assert.strictEqual(runCli(root, ['status', id, 'in_progress']).status, 0);
+    assert.strictEqual(readTasks(root)[0].reworked, 1);
+    assert.match(
+      fs.readFileSync(backlogPath(root), 'utf8'),
+      /^- reworked: 1$/m,
+      'and the line is really in the file'
+    );
+
+    // Round two, back to review and back out again.
+    runCli(root, ['status', id, 'review']);
+    runCli(root, ['status', id, 'in_progress']);
+    assert.strictEqual(readTasks(root)[0].reworked, 2);
+  });
+
+  // The half that makes the record readable: without it, a card accepted first
+  // time is indistinguishable from a card in a backlog written before T-0348.
+  it('review -> done stamps the count it leaves with, so 0 is a statement', () => {
+    const root = makeTmpRoot();
+    const id = reviewedTask(root, 'Accepted first time');
+    assert.strictEqual(runCli(root, ['status', id, 'done']).status, 0);
+
+    const [t] = readTasks(root);
+    assert.strictEqual(t.reworked, 0);
+    assert.match(fs.readFileSync(backlogPath(root), 'utf8'), /^- reworked: 0$/m);
+  });
+
+  it('review -> cancelled stamps it too', () => {
+    const root = makeTmpRoot();
+    const id = reviewedTask(root, 'Dropped');
+    runCli(root, ['status', id, 'cancelled']);
+    assert.strictEqual(readTasks(root)[0].reworked, 0);
+  });
+
+  // The whole point, end to end and through the real file: a verdict amended in
+  // place — the shape of T-0285 and T-0296 — is not a second round.
+  it('a verdict amended after acceptance does not turn into a rework round', () => {
+    const root = makeTmpRoot();
+    const id = reviewedTask(root, 'Amended in place');
+    runCli(root, ['status', id, 'done']);
+    // The reviewer comes back and appends a correction under a SECOND heading of
+    // the same name, without the card ever going back to a worker.
+    runCli(root, ['note', id, '--section', 'Review verdict', '--text', 'Correction: already merged.']);
+
+    const [t] = readTasks(root);
+    const headings = t.description
+      .split('\n')
+      .filter((line) => line.trim() === REVIEW_VERDICT_HEADING).length;
+    assert.strictEqual(headings, 2, 'the fixture must really carry two verdict headings');
+    assert.strictEqual(t.reworked, 0, 'and the record still says it was never sent back');
+
+    // `show` is where a human reads it, and the round must be absent there:
+    // it is only reported above 1.
+    const shown = JSON.parse(runCli(root, ['show', id]).stdout);
+    assert.ok(!('round' in shown), `no round should be reported: ${JSON.stringify(shown.round)}`);
+  });
+
+  // A card that never reached review has nothing to record, and must not gain a
+  // line — that is what keeps an existing backlog from being rewritten.
+  it('a transition that is not an exit from review records nothing', () => {
+    const root = makeTmpRoot();
+    const id = add(root, ['--title', 'Never reviewed']);
+    addBrief(root, id, 'brief');
+    for (const s of ['open', 'ready', 'in_progress']) runCli(root, ['status', id, s]);
+    assert.strictEqual(readTasks(root)[0].reworked, null);
+    assert.ok(!/- reworked/.test(fs.readFileSync(backlogPath(root), 'utf8')));
   });
 });

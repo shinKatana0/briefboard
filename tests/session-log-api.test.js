@@ -25,7 +25,7 @@ const { startBoard } = require('./helpers/board.js');
 // The board's own liveness check, not a hand-written kill(pid, 0): on POSIX that
 // succeeds for a killed-but-unreaped process, so a test writing it itself reads
 // a zombie as a live session (T-0202, T-0209).
-const { isProcessAlive } = require('../server/sessions.js');
+const { isProcessAlive, REGISTRY_VERSION } = require('../server/sessions.js');
 const { tempDir } = require('./helpers/tmp.js');
 
 // ---------- fixture helpers ----------
@@ -65,6 +65,43 @@ function sessionLogFiles(root) {
   return fs.readdirSync(dir).filter((f) => f.endsWith('.log')).map((f) => path.join(dir, f));
 }
 
+// A finished session left in the registry by a previous board run, pointing at
+// whatever path the caller names (T-0388). `status` is not 'running' and `board`
+// names no process, so the board restores it as it stands: what this varies is
+// the PATH and nothing else.
+//
+// `extra` overrides those fields. T-0415 needs it: the counter runs at the one
+// moment restore() has to CHANGE a record's status, so the record it counts is
+// one left `running` by a board that is gone — staged as it stands here, it is
+// adopted untouched and no log is ever opened for it.
+function plantSession(root, logPath, id = 'T-0011', extra = {}) {
+  const file = path.join(sessionsDir(root), 'registry.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      version: REGISTRY_VERSION,
+      sessions: [
+        {
+          id,
+          kind: 'briefing',
+          pid: 4242,
+          board: null,
+          startedAt: '2026-08-26T09:00:00.000Z',
+          endedAt: '2026-08-26T09:01:00.000Z',
+          logPath,
+          status: 'exited',
+          exitCode: 0,
+          signal: null,
+          ...extra,
+        },
+      ],
+      history: [],
+      dropped: {},
+    }) + '\n'
+  );
+}
+
 // Double quotes so a node path containing spaces survives; the -e scripts below
 // therefore use single quotes only.
 function q(value) {
@@ -78,10 +115,13 @@ function nodeCmd(script) {
 const activeServers = [];
 const activeRoots = [];
 
-async function setup(extraEnv) {
+// `prepare` runs on the project before the board is started, which is the only
+// moment a registry the board will RESTORE can be written (T-0388).
+async function setup(extraEnv, prepare) {
   const root = tempDir('briefboard-session-log-test-');
   fs.mkdirSync(path.join(root, 'doc', 'brief'), { recursive: true });
   fs.writeFileSync(path.join(root, 'doc', 'backlog.md'), sampleBacklog());
+  if (prepare) prepare(root);
   activeRoots.push(root);
   const server = await startBoard(root, extraEnv);
   activeServers.push(server);
@@ -243,6 +283,59 @@ describe('GET /api/sessions', () => {
     // A wrong figure looks exactly like a right one, so none is reported.
     assert.strictEqual((await sessions(server)).body.costs['T-0011'].tokens, null);
   });
+
+  // T-0415: the OTHER reader of the same planted field, and the one nobody has
+  // to ask for. This registry is written before the board starts and the count
+  // happens during that start — no request, no click, and the whole board end to
+  // end. The record is staged `running` because that is the one moment restore()
+  // counts a session: when it has to declare it interrupted.
+  it('does not count a log outside the session directory, and the board starts anyway', async () => {
+    const { root, server } = await setup(
+      {
+        BRIEFBOARD_SESSION_CMD: nodeCmd("console.log('x')"),
+        BRIEFBOARD_TOKENS_RE: 'tokens: (\\d+)',
+      },
+      (dir) => {
+        fs.writeFileSync(path.join(dir, 'usage.txt'), 'tokens: 999999\n');
+        plantSession(dir, path.join(dir, 'usage.txt'), 'T-0011', {
+          status: 'running',
+          endedAt: null,
+          exitCode: null,
+          signal: null,
+        });
+      }
+    );
+
+    // The file is readable and holds exactly what the declared expression looks
+    // for, so the zero below is a refusal and not an expression that never
+    // matched (T-0182).
+    assert.match(fs.readFileSync(path.join(root, 'usage.txt'), 'utf8'), /tokens: 999999/);
+
+    const cost = (await sessions(server)).body.costs['T-0011'];
+    assert.ok(cost, 'the task still has its session');
+    // Zero is the board's own statement — it counted nothing here — and it is
+    // not the absence a log holding no such number leaves, which is the
+    // commonest sight there is and would hide this one.
+    assert.strictEqual(cost.tokens, 0, 'the count is the board’s zero, never the planted file’s number');
+    assert.strictEqual(cost.tokenSessions, 1, 'and the figure is the board’s, so it is a session it has one for');
+
+    await waitFor(
+      () => /names a log outside/.test(server.getStderr()),
+      SPAWN_WAIT_BUDGET_MS,
+      'the refusal on the board’s own error output'
+    );
+    assert.ok(
+      server.getStderr().includes(path.join(root, 'usage.txt')),
+      `the refusal names the path: ${server.getStderr()}`
+    );
+
+    // And the board is a board: it answered the request above, and the session
+    // is still a session — dropping it over its path would take it out of the
+    // check made before every dispatch.
+    const record = await sessionFor(server, 'T-0011');
+    assert.ok(record, 'the session is still in the registry');
+    assert.strictEqual(record.status, 'interrupted');
+  });
 });
 
 // ---------- the cached board must not carry session state ----------
@@ -362,6 +455,40 @@ describe('GET /api/session/:id/log', () => {
     assert.match((await readJson(missing)).error, /no longer on disk/, answerOf(missing));
     // The server is still serving after both refusals.
     assert.strictEqual((await fetch(server.baseUrl + '/api/sessions')).status, 200);
+  });
+
+  // T-0388. The registry is a file in the project tree: it arrives with a clone
+  // and anything that can write into `.briefboard/` can edit it, and `logPath`
+  // was taken from it on `typeof === 'string'` alone. This is that file, planted
+  // before the board starts, and the whole endpoint end to end.
+  it('refuses a log path outside the session directory, distinguishably, and keeps the session', async () => {
+    const secret = 'ssh-rsa AAAA-not-yours';
+    const { root, server } = await setup(
+      { BRIEFBOARD_SESSION_CMD: nodeCmd("console.log('x')") },
+      (dir) => {
+        fs.writeFileSync(path.join(dir, 'id_rsa'), secret + '\n');
+        plantSession(dir, path.join(dir, 'id_rsa'));
+      }
+    );
+
+    // The file is there and readable, so what the board answers below is a
+    // refusal and not an accident of a missing file (T-0182).
+    assert.match(fs.readFileSync(path.join(root, 'id_rsa'), 'utf8'), /not-yours/);
+
+    const res = await fetch(server.baseUrl + '/api/session/T-0011/log');
+    const body = await readJson(res);
+    assert.strictEqual(res.status, 403, answerOf(body));
+    assert.match(body.error, /outside this project's session directory/, answerOf(body));
+    assert.ok(!JSON.stringify(body).includes(secret), 'not one byte of the file is served');
+    // 404 is what a session with no log answers, and a reader that cannot tell
+    // the two apart reads this refusal as an empty session.
+    assert.notStrictEqual(res.status, 404);
+
+    // And the record is untouched: a session dropped over its path is a session
+    // invisible to the check made before every dispatch.
+    const record = await sessionFor(server, 'T-0011');
+    assert.ok(record, 'the session is still in the registry');
+    assert.strictEqual(record.status, 'exited');
   });
 
   it('sends the tail of a large log and says how much there is in total', async () => {

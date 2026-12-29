@@ -13,6 +13,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { loadUiScript, createSandbox, runInSandbox } = require('./helpers/ui-harness.js');
+const { CHANGED_FRAME_READS, SESSIONS_FRAME_READS } = require('./helpers/sse-frame-reads.js');
 
 const UI_SRC = loadUiScript();
 
@@ -166,7 +167,18 @@ describe('the shutdown SSE event', () => {
       eventSources[0].onmessage({ data: 'sessions' });
       return { urls: fetchCalls.map(function (c) { return c.url; }), stopped: boardStopped };
     })()`);
-    assert.deepStrictEqual(result.urls, ['/api/board', '/api/sessions']);
+    // What each frame reads is defined once, in helpers/sse-frame-reads.js,
+    // because this file and ui-session.test.js both assert it and drifted apart
+    // when only one of them was updated (T-0545). The question HERE is only that
+    // both frames still do their ordinary reload across one another, so the
+    // expectation is the two definitions concatenated in the order the frames
+    // were delivered — this file holds no opinion of its own about either list.
+    //
+    // Worth knowing before deleting the /api/decision the changed frame carries:
+    // the nav's needs-decision count is a fact about BOTH stores since T-0536,
+    // so a frame that is not about decisions reads the decision store precisely
+    // so that a decision recorded in another window lowers this window's badge.
+    assert.deepStrictEqual(result.urls, [...CHANGED_FRAME_READS, ...SESSIONS_FRAME_READS]);
     assert.strictEqual(result.stopped, false);
   });
 });

@@ -61,10 +61,30 @@ describe('waitForExit still fails a process that does not exit (T-0271)', () => 
     // p50 of its own population as soon as the machine was busy. It gets the
     // budget this suite measured for that population.
     assert.strictEqual(await waitForExit(proc, SPAWNED_LIFETIME_BUDGET_MS), 7);
-    // The second is the test's subject and keeps the short bound: the exit is
-    // behind us, so it must answer from the process rather than arm a listener
-    // nothing will ever fire, and only a tight number proves that.
+    // The second is the test's subject: the exit is behind us, so the call must
+    // answer from the process rather than arm a listener nothing will ever fire.
+    //
+    // The short bound is a real guard and not a decorative one, contrary to what
+    // T-0324 was filed saying: measured by replacing waitForExit's early-return
+    // condition with `false`, the line below then rejects with "process N did not
+    // exit within 300ms" and the test goes red. What the bound does NOT catch is
+    // an early return that answers immediately AND arms a listener anyway —
+    // measured the same way, that mutation passes it untouched, because the
+    // answer still arrives inside 300ms.
+    //
+    // So the mechanism the comment names is asserted directly rather than
+    // inferred from a duration, and the bound is left meaning what it really
+    // means: that an answer arrived, not that nothing was armed to produce it.
+    // Counting listeners also costs the machine nothing, which is the second
+    // reason to prefer it to a tighter number (T-0318).
+    const armed = proc.listenerCount('exit');
     assert.strictEqual(await waitForExit(proc, SHORT_MS), 7);
+    assert.strictEqual(
+      proc.listenerCount('exit'),
+      armed,
+      "the call left an exit listener on a process whose 'exit' has already fired: nothing will " +
+        'ever run it, and answering from the process means arming nothing at all'
+    );
   });
 });
 

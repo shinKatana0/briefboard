@@ -18,6 +18,7 @@ const { spawnSync } = require('node:child_process');
 const { fetch } = require('./helpers/bounded.js');
 const { startBoard } = require('./helpers/board.js');
 const { tempDir } = require('./helpers/tmp.js');
+const { removeOrReport } = require('./helpers/rm.js');
 
 const CLI_PATH = path.join(__dirname, '..', 'tools', 'task.mjs');
 
@@ -60,7 +61,7 @@ async function setup(tasks, archived) {
 
 afterEach(async () => {
   while (activeServers.length) await activeServers.pop().stop();
-  while (activeRoots.length) fs.rmSync(activeRoots.pop(), { recursive: true, force: true });
+  while (activeRoots.length) removeOrReport(activeRoots.pop());
 });
 
 async function boardOf(server) {

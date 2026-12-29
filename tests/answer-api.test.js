@@ -161,6 +161,7 @@ const LONG_SESSION = "console.log('pid=' + process.pid); setInterval(function(){
 
 const activeServers = [];
 const activeRoots = [];
+const activeTimers = [];
 
 async function setup(extraEnv, backlog) {
   const root = makeFixtureRoot(backlog);
@@ -170,7 +171,29 @@ async function setup(extraEnv, backlog) {
   return { root, server };
 }
 
+/**
+ * Keeps a lock file as fresh as a live holder's would be. The server steals a
+ * lock whose file is older than LOCK_STALE_MS (10 s), and answering an HTTP
+ * request under a loaded machine (a full suite runs about twenty files at
+ * once, T-0271) is not guaranteed to stay well under that — so a case that
+ * stamps a lock once and then awaits a request can have it age out from under
+ * it before the server even checks (T-0207, T-0500).
+ */
+function keepFresh(lockPath) {
+  const timer = setInterval(() => {
+    const now = new Date();
+    try {
+      fs.utimesSync(lockPath, now, now);
+    } catch {
+      /* released or stolen: whatever the reader answered is already decided */
+    }
+  }, 1000);
+  activeTimers.push(timer);
+  return () => clearInterval(timer);
+}
+
 afterEach(async () => {
+  while (activeTimers.length) clearInterval(activeTimers.pop());
   while (activeServers.length) await activeServers.pop().stop();
   while (activeRoots.length) await removeTree(activeRoots.pop());
 });
@@ -421,9 +444,11 @@ describe('POST /api/task/:id/answer — preconditions', () => {
 
   it('503 with Retry-After while another writer holds the backlog lock', async () => {
     const { root, server } = await setup({ BRIEFBOARD_LOCK_TIMEOUT_MS: '50' });
-    // A lock file nobody will release, kept fresh so it is never taken for a
-    // stale one (the server steals locks older than 10s).
-    fs.writeFileSync(backlogPath(root) + '.lock', `999999 ${Date.now()}\n`);
+    // A lock file nobody will release, kept fresh (T-0500) so it is never taken
+    // for a stale one (the server steals locks older than 10s).
+    const lockPath = backlogPath(root) + '.lock';
+    fs.writeFileSync(lockPath, `999999 ${Date.now()}\n`);
+    keepFresh(lockPath);
     const before = backlogText(root);
 
     const res = await answer(server, { text: 'Contended.' });

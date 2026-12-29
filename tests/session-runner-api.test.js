@@ -273,7 +273,7 @@ describe('a session that ends with questions instead of ready', () => {
 describe('a non-loopback bind disables sessions', () => {
   it('warns at start-up and answers "disabled" even with a command configured', async () => {
     const { root, server } = await setup({
-      HOST: '0.0.0.0',
+      AGENTBOARD_HOST: '0.0.0.0',
       BRIEFBOARD_SESSION_CMD: nodeCmd("console.log('should not run {id}')"),
     });
     assert.match(server.getStderr(), /WARNING[\s\S]*loopback[\s\S]*sessions are disabled/i);

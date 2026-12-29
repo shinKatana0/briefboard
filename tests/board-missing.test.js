@@ -22,6 +22,7 @@ const { readJson, answerOf } = require('./helpers/response.js');
 const { startBoard } = require('./helpers/board.js');
 const { loadUiScript, createSandbox, runInSandbox } = require('./helpers/ui-harness.js');
 const { tempDir } = require('./helpers/tmp.js');
+const { removeOrReport } = require('./helpers/rm.js');
 
 const MISSING = 'doc/backlog.md not found';
 
@@ -32,7 +33,7 @@ const roots = [];
 
 afterEach(async () => {
   while (boards.length) await boards.pop().stop();
-  while (roots.length) fs.rmSync(roots.pop(), { recursive: true, force: true });
+  while (roots.length) removeOrReport(roots.pop());
 });
 
 /** A project on the clone path: doc/brief/ is there, the backlog is not. */

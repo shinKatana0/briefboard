@@ -24,7 +24,7 @@
 // The range belongs to the human running boards by hand; a test needs any port,
 // not a memorable one, so it must not compete for that range.
 //
-// A public bind (HOST=0.0.0.0) goes the same way. It used to be the exception,
+// A public bind (AGENTBOARD_HOST=0.0.0.0) goes the same way. It used to be the exception,
 // because on Windows another board could take 127.0.0.1 on the same port and
 // answer in its place; since T-0133 a public bind holds the loopback addresses
 // itself, so the port it prints is its own.
@@ -39,7 +39,7 @@ const { spawn } = require('node:child_process');
 
 const { waitUntilReady, waitForExit, stopProcess } = require('./bounded.js');
 const timing = require('./timing.js');
-const { SPAWN_WAIT_BUDGET_MS } = require('./wait.js');
+const { SPAWN_WAIT_BUDGET_MS, waitFor } = require('./wait.js');
 const { AUTO_PORT_VALUE } = require('../../server/listen.js');
 
 const HOST = '127.0.0.1';
@@ -52,9 +52,22 @@ const SERVER_PATH = path.join(__dirname, '..', '..', 'server', 'server.js');
 // max 18.3 s — past the budget, and the failure would have read "server did not
 // start", which is the one thing that had not happened (T-0223).
 const BANNER_TIMEOUT_MS = SPAWN_WAIT_BUDGET_MS;
-// The banner's first line carries the bound port; `sessions:` is its last one.
+// The banner's first line carries the bound port. Which line is its LAST is not
+// recorded here, and deliberately (T-0352).
+//
+// This used to also wait for /\nsessions: /, under a comment saying that was the
+// banner's last line. It had not been since T-0122 and T-0159 added `worker:`,
+// `review:` and `watchdog:` after it, and T-0347 then added a conditional
+// `model:` after those — so the wait resolved with three or four lines still
+// unwritten, and the comment went on asserting otherwise. Nothing was ever red:
+// the lines are printed in one synchronous block and almost always arrive
+// together. A guard that is right by accident is the defect this card is about.
+//
+// Naming the new last line would buy the same accident a later date, and a fifth
+// line will be added. So the wait promises only what it returns — the port — and
+// a test that READS a banner line waits for that line, with waitForStdout()
+// below. No line is privileged, and adding one changes nothing here.
 const BANNER_URL_RE = /briefboard: http:\/\/[^\s:]+:(\d+)/;
-const BANNER_END_RE = /\nsessions: /;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -99,9 +112,7 @@ async function waitForBanner(proc, read, timeoutMs = BANNER_TIMEOUT_MS) {
     // async one would destructure to the defaults forever (T-0189, T-0223).
     const { stdout = '', stderr = '' } = await read();
     const m = stdout.match(BANNER_URL_RE);
-    // Wait for the last banner line too, or a test may read stdout before the
-    // rest of it has arrived.
-    if (m && BANNER_END_RE.test(stdout)) return Number(m[1]);
+    if (m) return Number(m[1]);
     if (proc.exitCode !== null || proc.signalCode !== null) {
       throw new Error(`server exited early code ${proc.exitCode}, stderr: ${stderr}`);
     }
@@ -110,6 +121,23 @@ async function waitForBanner(proc, read, timeoutMs = BANNER_TIMEOUT_MS) {
     }
     await sleep(50);
   }
+}
+
+/**
+ * Waits for `re` in the stdout `read()` has collected so far, and hands back the
+ * match. The line-level companion to waitForBanner() (T-0352): that one promises
+ * the port, this one is how a caller gets any OTHER line it means to read.
+ *
+ * Taken as a function rather than a board, because the two files that spawn a
+ * board themselves — tests/server-startup.test.js and tests/init-cli.test.js —
+ * have a `read` and no board object to hang it off. startBoard()'s
+ * `waitForStdout` below is this with its `read` already supplied.
+ *
+ * `re` must not be global: an /g regex carries lastIndex between polls and would
+ * step past its own match.
+ */
+function waitForOutput(read, re, timeoutMs) {
+  return waitFor(async () => ((await read()).stdout || '').match(re), timeoutMs, `${re} on stdout`);
 }
 
 /**
@@ -144,6 +172,10 @@ async function startBoard(root, env = {}, { serverPath = SERVER_PATH, timeoutMs 
   proc.stdout.on('data', (c) => (stdout += c.toString()));
   proc.stderr.on('data', (c) => (stderr += c.toString()));
   const out = () => ({ stdout, stderr });
+  // 'close', not 'exit': the process has gone AND its pipes have been drained.
+  // Subscribed here rather than when someone asks, because by then the event may
+  // already have fired and a listener added afterwards waits for ever.
+  const closed = new Promise((resolve) => proc.once('close', resolve));
 
   let port;
   try {
@@ -167,6 +199,13 @@ async function startBoard(root, env = {}, { serverPath = SERVER_PATH, timeoutMs 
     out,
     getStdout: () => stdout,
     getStderr: () => stderr,
+    // Wait for a line this test is about to read, and hand back the match.
+    //
+    // startBoard() promises the port and nothing else about the banner (T-0352),
+    // so this is what a test uses for any other line: it waits for the line it
+    // actually reads instead of for whichever line happened to be last when the
+    // test was written.
+    waitForStdout: (re, timeoutMs) => waitForOutput(out, re, timeoutMs),
     alive: () => proc.exitCode === null && proc.signalCode === null,
     // A function, not a promise: a server that is meant to stay up must not
     // leave a rejected timeout promise behind for nobody to catch.
@@ -175,6 +214,16 @@ async function startBoard(root, env = {}, { serverPath = SERVER_PATH, timeoutMs 
       timing.record('board-stop', { pidOf: proc.pid, port });
       return stopProcess(proc);
     },
+    // Everything the board ever wrote, and the proof that there is no more of
+    // it coming. `stop()` resolves on 'exit', which can fire with bytes still in
+    // flight; this waits for the pipes to close as well.
+    //
+    // What it is for is the one shape waitForStdout() cannot serve: a NEGATIVE
+    // assertion about the output (T-0352). "This line was never printed" cannot
+    // be settled by waiting for a line — the whole point is that no line is
+    // coming — so it needs an end to the stream instead, and the process ending
+    // is the only end the board offers.
+    drained: () => closed,
   };
 }
 
@@ -185,5 +234,6 @@ module.exports = {
   freePort,
   occupyPort,
   waitForBanner,
+  waitForOutput,
   startBoard,
 };

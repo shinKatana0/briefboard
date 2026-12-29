@@ -23,6 +23,7 @@ const path = require('node:path');
 const { startBoard, HOST } = require('./helpers/board.js');
 const { waitFor } = require('./helpers/wait.js');
 const { tempDir } = require('./helpers/tmp.js');
+const { removeOrReport } = require('./helpers/rm.js');
 
 const BACKLOG = [
   '# Backlog\n',
@@ -52,7 +53,7 @@ async function board() {
 
 afterEach(async () => {
   while (boards.length) await boards.pop().stop();
-  while (roots.length) fs.rmSync(roots.pop(), { recursive: true, force: true });
+  while (roots.length) removeOrReport(roots.pop());
 });
 
 /**

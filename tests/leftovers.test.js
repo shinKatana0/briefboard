@@ -26,7 +26,7 @@ const {
   isProcessAlive,
   parseProcessTable,
   processTableCommand,
-  processStateCommand,
+  processStatesCommand,
   isZombieState,
   processTree,
   survivingLeftovers,
@@ -43,6 +43,9 @@ const { waitForExit } = require('./helpers/bounded.js');
 const { removeTree } = require('./helpers/rm.js');
 const { SPAWN_WAIT_BUDGET_MS, waitFor: waitForCondition } = require('./helpers/wait.js');
 const { tempDir } = require('./helpers/tmp.js');
+// A zombie is staged in one place for the whole suite, and that place is the
+// only one allowed to write `kill(pid, 0)` by hand (T-0209, T-0359).
+const { stoppedPid } = require('./helpers/zombie.js');
 
 const WIN = process.platform === 'win32';
 // The same pair of numbers tests/kill-tree.test.js reasons about (T-0182): the
@@ -299,58 +302,6 @@ async function deadPid() {
   return proc.pid;
 }
 
-// A process that has stopped running, staged as far as each platform allows.
-//
-// Windows frees a pid the moment the process ends, so a process that has exited
-// is the whole of the case there. POSIX holds the pid until the parent reaps the
-// child, and a parent that never wait()s — PID 1 in a plain container, a daemon
-// started from something that does not wait — leaves a ZOMBIE sitting at that
-// pid indefinitely, with `kill(pid, 0)` going on succeeding for it. That is the
-// case this staging exists for (T-0202).
-//
-// The parent that will not reap is a Node process with its event loop blocked:
-// libuv reaps a child from the loop when SIGCHLD arrives, so a loop that never
-// comes back never reaps. A shell will not do — measured in node:22-bookworm,
-// dash reaps a background child of `sh -c 'kid & sleep 3'` on its own.
-const ZOMBIE_MAKER = [
-  'const kid = require("child_process").spawn(process.execPath, ["-e", "0"], { stdio: "ignore" });',
-  'require("fs").writeFileSync(process.argv[1] + ".tmp", String(kid.pid));',
-  'require("fs").renameSync(process.argv[1] + ".tmp", process.argv[1]);',
-  'Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);',
-].join('\n');
-
-const zombieParents = [];
-async function stoppedPid() {
-  if (WIN) return deadPid();
-  const pidFile = path.join(fixtures, `zombie-${++seq}.pid`);
-  const parent = spawn(process.execPath, ['-e', ZOMBIE_MAKER, pidFile], {
-    cwd: fixtures,
-    stdio: 'ignore',
-    detached: true,
-    windowsHide: true,
-  });
-  zombieParents.push(parent);
-  const pid = await waitFor(() => readWorkerPid(pidFile), 'the short-lived child to report its pid');
-  // Asked of the machine directly, not through the code under test, so that this
-  // staging is a fact about the container rather than a second reading of what
-  // is being checked.
-  await waitFor(() => {
-    try {
-      // No `stdio` of its own: execFileSync hands the output back as its return
-      // value, and there is no pipe here for anything to block on.
-      return execFileSync('ps', ['-o', 'state=', '-p', String(pid)], { encoding: 'utf8' })
-        .trim()
-        .startsWith('Z');
-    } catch {
-      return false;
-    }
-  }, 'the child to become a zombie its parent will not reap');
-  // Vacuity guard, and the whole reason the case exists: the only liveness check
-  // Node has on every platform still says this corpse is alive.
-  assert.doesNotThrow(() => process.kill(pid, 0), 'the pid was freed, so nothing was staged');
-  return pid;
-}
-
 // And a board that IS alive, so that "another board is still running this
 // session" is a fact about a real process rather than a number.
 const boards = [];
@@ -409,16 +360,6 @@ afterEach(async () => {
     hardKill(proc.pid);
     pids.push(proc.pid);
   }
-  // The parents staged never to reap: their groups go, and the corpse in each
-  // stays one until something reaps it, which in a container without an init is
-  // nothing. Two pids for the whole file, and they hold no resources.
-  for (const proc of zombieParents.splice(0)) {
-    try {
-      process.kill(-proc.pid, 'SIGKILL');
-    } catch {
-      /* already gone */
-    }
-  }
   await Promise.all(pids.map(waitGone));
   while (projects.length) await removeTree(projects.pop());
 });
@@ -441,8 +382,11 @@ describe('reading the process table (T-0193)', () => {
     assert.match(args.at(-1), /'\{0\} \{1\} - \{2:/);
   });
 
-  it('asks for one pid at a time out of the same table, for the check that cannot wait', () => {
-    assert.deepStrictEqual(processStateCommand(431), ['ps', ['-o', 'state=', '-p', '431']]);
+  it('asks the same table for the states alone, for the check that cannot wait', () => {
+    // Every pid at once, and not one spawn per pid: the two fields the sweep
+    // needs and this check does not are left out, and nothing else differs
+    // (T-0359).
+    assert.deepStrictEqual(processStatesCommand(), ['ps', ['-eo', 'pid=,state=']]);
   });
 
   it('reads both shapes, and drops what is not a process line', () => {

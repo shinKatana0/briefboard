@@ -31,10 +31,11 @@ contain lists, code, etc. Ends at the next `## T-...`.
 | `status`   | `backlog` \| `open` \| `ready` \| `in_progress` \| `review` \| `done` \| `cancelled` |
 | `created`  | Date and time of creation, `YYYY-MM-DD HH:MM:SS` (machine local time). Earlier versions wrote the date alone, so `YYYY-MM-DD` is accepted as well; anything else is an error. |
 | `closed`   | Date and time of completion/cancellation, same two shapes as `created`; while not closed — the `—` character. Set in exactly the closing statuses: `done` and `cancelled` carry a date, every other status carries `—`. `tools/task.mjs validate` checks both directions (T-0170). |
-| `briefs`   | Comma-separated list of brief IDs; if there are no briefs — empty.     |
+| `briefs`   | Comma-separated list of brief IDs; if there are no briefs — empty. An entry that is not shaped `T-NNNN-NN` is dropped by `parseBacklog` and would be gone from the file on the next save, so `tools/task.mjs validate` reports it (T-0392). |
 | `labels`   | Comma-separated list of the user's own labels, in the order written. **Optional line: written only when the list is non-empty**, so a task with no labels has no `labels` line at all. Set it with `tools/task.mjs labels` or from the card's dialog. The set of labels is **implicit**: there is no registry and nothing declares them — a label exists while some task carries it, and the last task dropping it is what makes it disappear. Names follow the rules below. |
 | `depends`  | Comma-separated list of task IDs this task cannot start before. **Optional line: it is written only when the list is non-empty**, so a task with no prerequisites has no `depends` line at all. Set it with `tools/task.mjs depends`. |
 | `profile`  | The run profile of this task's agent sessions — one value out of the list the USER declares in `BRIEFBOARD_PROFILES`. **Optional line: written only when non-empty**; empty means "as usual", i.e. the first declared profile. Set it with `tools/task.mjs profile`. briefboard never interprets the value: it checks that it is in the declared list and substitutes it into the command template as `{profile}`, exactly as it does `{id}`. What a profile *means* — a model, a reasoning level, another agent — belongs to whoever wrote that template. A value outside the list does not start a session at all. |
+| `reworked` | How many times this task was sent back from `review` for another round — a non-negative integer (T-0348). **Written by the board and the CLI, never by hand**: whoever performs a transition OUT of `review` records it, so `review -> in_progress` adds one and `review -> done`/`cancelled` stamps the count the task was closed on. **Optional line, and its absence is meaningful**: no line at all means this backlog never recorded the task's exit from review, which is not the same statement as `- reworked: 0` ("it left review, having never been sent back"). That is why a task accepted on its first review carries an explicit `0` rather than no line. The round a task is on is this number plus one; with no line recorded it is approximated by counting `### Review verdict` headings instead, which over-counts a verdict amended in place — the approximation this field exists to replace. A value that is not a non-negative integer is read as no record. |
 
 ### Label names (T-0279)
 
@@ -161,6 +162,10 @@ What follows from it, and is not negotiable:
 - A task must not depend on itself, on a task that does not exist, or in a cycle of any
   length. `tools/task.mjs validate` reports all three, and the `depends` subcommand refuses
   to write such a list in the first place.
+- Those three are broken **references**. An entry `parseBacklog` cannot read at all — say a
+  hand-written `- depends: T-007`, three digits — is a broken **spelling**: the reader drops
+  it and the next save writes the task without that prerequisite, so `validate` reports it
+  too, in its own separate message (T-0392).
 - Waiting for something outside the project is modelled the same way: file the wait as a task
   of type `external` and depend on it. There is no `blocked` status and no free-text
   "blocked: reason" field — a status would drag the task out of the phase it is really in
@@ -236,6 +241,83 @@ call for leaves a literal backslash in the description text.
 
 Known, accepted trade-off: description text that literally begins with `\## ` or with
 `\- key: value` loses one leading backslash per write-read round-trip.
+
+### The review record (T-0384)
+
+The statuses say a task was accepted. They cannot say **which** acceptance criterion was
+satisfied, which was not, which had insufficient evidence, and what any of that rested on.
+The review record is the part of the format that can, and it is deliberately the smallest
+thing that can: a per-criterion row, in the card's own description, written by one command.
+
+A record is a `### Review record N` section of a description, carrying one fenced ` ```json `
+block per row. `N` counts review rounds, not rows: a second round opens `### Review record 2`
+rather than growing the first, because a task returned for rework comes back with different
+code behind it. The heading may be labelled — `### Review record 2 — after rework` is still
+record 2 — by the same rule the worker-report heading follows.
+
+```json
+{
+  "brief": "T-0007-01",
+  "criterion": 3,
+  "hash": "6634e404",
+  "verdict": "insufficient-evidence",
+  "reasoning": "The report claims the suite is green and names no run.",
+  "evidence": [
+    { "type": "session", "ref": "s-42" },
+    { "type": "artifact", "ref": "server/parser.js", "at": "8e15072" }
+  ],
+  "reviewed": "2026-08-26 14:37:49"
+}
+```
+
+**A criterion is addressed by `(brief, criterion)` and checked by `hash`.** `criterion` is the
+1-based position of the checkbox under the brief's acceptance-criteria heading; `hash` is the
+first 8 hex digits of the SHA-256 of that criterion's text with whitespace collapsed. A brief
+is frozen once its task is `ready` (§3), so the pair is stable in normal use. The hash is what
+makes the abnormal use visible: when somebody edits a brief anyway, a row whose hash no longer
+matches reads as **stale** — "this criterion changed after it was reviewed" — and its verdict
+is not reported at all, because it was a judgement about text that no longer stands. It is a
+change-detector, not a security boundary: a person who can edit the brief can edit the record
+beside it.
+
+**`verdict` is one of `satisfied`, `not-satisfied`, `insufficient-evidence`.** The third is the
+reason the record exists. It is the state a control surface must be able to hold, and before
+this section it was either absorbed into a paragraph or not said.
+
+**`evidence` is a list of typed REFERENCES to things briefboard already holds — never copies.**
+The epistemic class comes with the type and is never written down:
+
+| type | points at | class |
+| --- | --- | --- |
+| `report` | a `### Worker report` section on this card | REPORTED |
+| `session` | a session record — its id, its exit code, its log | OBSERVED |
+| `git` | a branch, a merge, a worktree state | OBSERVED |
+| `artifact` | a path, in `ref`, with the commit it is read at in `at` | OBSERVED |
+| `user` | a statement by a person | REPORTED |
+| `ai` | a model reading, with its audit record | AI_INFERRED |
+
+A row has no field for a class, so "reported" cannot be promoted to "observed" by whoever is
+typing; a `"class"` key put into a block by hand is preserved like any unknown field and
+changes nothing about what is read. A type this version does not know reads as `UNKNOWN` and
+is never treated as observed.
+
+**Rows are only ever appended.** `tools/task.mjs review-record` adds a block and rewrites none
+that are already there, so a record written by a version that knows a field this one does not
+survives a read-write cycle byte for byte — §"Unknown fields" applied to a section instead of
+to a field line. A block this version cannot parse is counted and reported, never skipped.
+
+Three things the record deliberately does **not** do, each of which would have been easy:
+
+- **No model writes a row.** An `ai` reference points at an audit record; it is not a verdict.
+  Model output does not enter a card's factual state, and there is no route, endpoint or flag
+  by which it could.
+- **`done` is not gated on a complete record.** What the record does instead is make the
+  absence visible: `review-record T-0007` says how many criteria have no row, and which
+  reviewed ones rest on no evidence at all. A decision reached with no evidence is allowed and
+  is recorded as such — which is the point, since today it is indistinguishable from one
+  reached with evidence.
+- **The checkboxes in the brief are never ticked.** The brief states what was asked, the record
+  states what was found, and writing the second into the first destroys the first.
 
 ## 2. The doc/brief/ folder
 
@@ -367,12 +449,30 @@ What is in / what is out.
      be in `review` (anything else is 409, an unknown id 404), and the endpoint both makes
      that transition and starts the same isolated worker session as `/start`, on the round's
      own branch. That branch must exist: a missing `task/T-NNNN` is refused (`no-branch`),
-     because a rework beginning from HEAD would begin without the work it is sent to redo,
-     and a session already alive on the card is refused too (`already-running`). The round
-     the dispatch opens is **derived and stored nowhere** — one past the `### Review verdict`
-     sections the description already holds — so nothing is added to the format for it. A
+     because a rework beginning from HEAD would begin without the work it is sent to redo.
+     A session already alive on the card also stops the dispatch (`already-running`), and
+     **whose session it is decides whether anything was written first** (T-0390). One of this
+     board's own is caught before the write: 409, with the card untouched in `review`. One
+     belonging to a second board on the same project (T-0102) is not — the check reads this
+     board's own session records — so the transition and the round are written, the registry
+     file then refuses the dispatch, and both are given back. That answer is a **200** carrying
+     `rolledBack: true` and `status: review`, the same pair `/start`'s rollback reports, and
+     not a 409. `already-running` is the class in both and could not be anything else, so
+     `rolledBack` is the field that tells them apart: `tools/task.mjs rework` maps both to
+     exit 9, and the card is in `review` after either. The round the
+     dispatch opens is **recorded**, in the `reworked` field above: this endpoint performs
+     the transition, so it writes it down, and the number it answers with is that count plus
+     one. Until T-0348 it was derived instead — one past the `### Review verdict` sections the
+     description held — and that is now only the fallback for a task carrying no record,
+     because a description states verdicts and not rounds: a reviewer amending a verdict in
+     place opens a second section without the card ever going back to a worker, and counting
+     sections calls that a round. Since T-0343 the number is not visible only here: `show`,
+     `list --json`, GET `/api/board` and the card itself carry `round` whenever it is greater
+     than 1. A card that never went back reports nothing. `resume` does not move the number,
+     because it performs no transition out of `review`; `rework` does, because it is one. A
      dispatch that reaches no session puts the task back to `review`, where the transition
-     came from, by the same conditional write as `/start` (T-0325).
+     came from, **and puts the recorded count back with it** — a round nothing was dispatched
+     for is not a round — by the same conditional write as `/start` (T-0325).
    - `POST /api/task/:id/resume` (T-0333) — the **Resume the work** button on a card in In
      Progress. It is **not** a transition and it writes nothing: the task must ALREADY be in
      `in_progress` (anything else is 409, an unknown id 404), and all the endpoint does is
@@ -409,7 +509,16 @@ What is in / what is out.
      same session again — the briefing one from `open`, the worker one (isolated) from
      `in_progress`, the review one from `review` — with the same non-transactional rule: a
      session that will not start is
-     reported in the response, never by undoing the answer. Structure-lookalike lines in the answer are **not** rejected — they are escaped on
+     reported in the response, never by undoing the answer. The isolated one takes the same
+     branch check `/rework` and `/resume` take, and takes it **after** the write (T-0393): the
+     answer a person typed is content and stands, the restart is an action and is refused, so a
+     missing `task/T-NNNN` answers 200 with the append done, `answered: true`, and
+     `session`/`reason` both `no-branch` beside `branch` and `detail`. It is the one place that
+     class arrives in a 200 rather than a 409, because the response has to carry BOTH facts: a
+     200 mentioning only the write reads as success, and a 409 mentioning only the refusal
+     reads as though nothing was saved. The two dispatches that have no branch of their own —
+     the briefing and the review session, which run in the project directory — are not checked
+     and cannot be refused for it. Structure-lookalike lines in the answer are **not** rejected — they are escaped on
      write like any description (see "Escaping in the description"), so a markdown heading in
      an answer is ordinary text.
 
@@ -451,6 +560,21 @@ What is in / what is out.
      accepted as it always was, and so is one with SEVERAL matching branches — that ambiguity is
      the board's own, and refusing a human's verdict over it would be worse than recording it.
      The endpoint does **not** merge, and there is still no route that does (T-0117).
+
+     **A check that could not be made is a third answer, not a second yes (T-0389).** When git
+     cannot be asked at all it reports no branch and no merge — the same shape a task nobody
+     branched for reports — so this used to fall through to accept, and `done` is terminal.
+     `no-git` and `not-a-repo` are stable facts about the project: a briefboard project without
+     git is legitimate, `done` stays reachable there, and the acceptance is recorded. Anything
+     else is the check itself failing, may read differently a second later, and is refused with
+     409 under its own class — `timeout` for a git call that never came back, `check-failed` for
+     a merge question git answered nothing about (an unborn HEAD does this). Never as
+     `not-merged`: a merge check that did not happen must not be reported as one that failed,
+     or a caller reading only `reason` goes looking for a branch to merge. Every 200 from this
+     route carries `mergeCheck` — `merged`, `no-branch`, `ambiguous-branch`, `no-git` or
+     `not-a-repo` — and `merged` is the only value of it that says a branch was verified, so an
+     acceptance carrying no merge check is distinguishable from one that carries a verified
+     merge. Recording that fact on the card itself is T-0384's, not this field's.
    - `POST /api/task/:id/remove-worktree` (T-0148) — the **Remove the worktree** button, and the
      board's only write to git. It is not a transition and it touches no backlog: it removes
      `.briefboard/worktrees/T-NNNN` and nothing else, under the rules of T-0099 — one branch
@@ -460,6 +584,21 @@ What is in / what is out.
      naming its `reason` (`not-merged`, `dirty`, `ambiguous-branch`, `session-running`,
      `bad-status`), and a worktree that is already gone a 404. The branch and its commits are
      never touched — deleting a branch stays a terminal act.
+
+   **Every refusal names its class in `reason`, beside the message (T-0323).** The values are
+   `no-task` (404), `bad-status` (409, the endpoint's own status gate) and, for `/start` alone,
+   `blocked` (409, the dependency gate) — plus the ones particular endpoints add:
+   `already-running` (which on `/rework` alone also rides in a 200, beside the write it DID
+   undo, T-0390), `no-branch` on the two dispatches past `ready` and on `/answer`'s
+   isolated restart (where it rides in a 200 beside the write it did not undo, T-0393), and `not-merged`,
+   `dirty`, `ambiguous-branch`, `session-running`, `timeout` and `check-failed` on the two
+   above. They are the same names
+   `tools/task.mjs` maps to exit codes (`BOARD_EXITS` in `server/boardstatus.js`), never a
+   second vocabulary. `/done` and `/remove-worktree` had this from the start; `/start` and
+   `/review` sent `{error}` alone until T-0323, so a client told `/start`'s **two different
+   409s** apart by matching the server's English — and rewording one sentence in `server.js`
+   silently changed that client's exit code. The message stays exactly where it was: `reason`
+   is added beside it, so a reader still gets a sentence and no existing client broke.
 
    Every one of them is narrow by design: the action is part of the route, so there is no
    generic "set any status" endpoint, and the client's own status check is UX only — the

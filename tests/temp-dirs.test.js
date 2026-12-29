@@ -162,3 +162,108 @@ describe('a test file removes the temporary directories it made (T-0261)', () =>
     }
   });
 });
+
+// T-0450. Eleven test files had a between-tests hook removing a temporary
+// PROJECT root with a bare fs.rmSync, and ten of them now report instead of
+// throwing (removeOrReport, T-0410). What makes that safe is not the hook: it is
+// that the root came from tempDir() above, so the `after()` in helpers/tmp.js
+// removes it AGAIN, on removeTree's budget, and fails the file if it cannot.
+// The card was filed against generalising T-0410's fix, so the coverage it rests
+// on is asserted here rather than argued: the three cases below are "the second
+// removal happens", "without it the same hook leaks", and "it still throws".
+const RM_HELPER = path.join(__dirname, 'helpers', 'rm.js');
+
+// A hook that gives up on EVERY attempt, without needing a holder: the injected
+// `rm` is removeOrReport's own seam (tests/rm-helper.test.js), and it makes the
+// give-up deterministic and the same on every platform.
+const GIVES_UP = [
+  `const { removeOrReport } = require(${q(RM_HELPER)});`,
+  "const { afterEach } = require('node:test');",
+  'const alwaysHeld = () => { const e = new Error("held"); e.code = "EPERM"; throw e; };',
+  'let made;',
+  'afterEach(() => { removeOrReport(made, { rm: alwaysHeld }); });',
+  "it('passes', () => { made = makeAndReport(); });",
+];
+
+// `make()` in the two builders above returns nothing, and a hook needs the path
+// as a value.
+const REPORTING_MAKE = ['const makeAndReport = () => { const d = madeDir(); report(d); return d; };'];
+
+const givesUpViaHelper = () =>
+  [
+    ...PREAMBLE,
+    `const { tempDir } = require(${q(HELPER)});`,
+    "const madeDir = () => tempDir('briefboard-tmpguard-');",
+    ...REPORTING_MAKE,
+    ...GIVES_UP,
+  ].join('\n');
+
+const givesUpViaRawMkdtemp = () =>
+  [
+    ...PREAMBLE,
+    "const os = require('node:os');",
+    "const path = require('node:path');",
+    "const madeDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'briefboard-tmpguard-raw-'));",
+    ...REPORTING_MAKE,
+    ...GIVES_UP,
+  ].join('\n');
+
+// helpers/tmp.js destructures removeTree at load, so replacing the export BEFORE
+// requiring it is what puts a failing removal under the hook whose behaviour is
+// the subject — without waiting out removeTree's real 45 s budget.
+const secondRemovalFails = (patched) =>
+  [
+    ...PREAMBLE,
+    `const rm = require(${q(RM_HELPER)});`,
+    patched ? 'rm.removeTree = async () => { throw new Error("still held by something"); };' : '',
+    `const { tempDir } = require(${q(HELPER)});`,
+    "it('passes', () => { report(tempDir('briefboard-tmpguard-')); });",
+  ].join('\n');
+
+describe('a hook that reports instead of throwing is covered by the end of the file (T-0450)', () => {
+  it('the directory it gave up on is gone when the file ends, and the file is green', () => {
+    const run = runFixture(givesUpViaHelper());
+
+    reallyMadeOne(run);
+    // Without this the run would say nothing: a hook whose removal SUCCEEDED
+    // would leave exactly the same green file and empty %TEMP% (T-0182).
+    assert.match(
+      run.out,
+      /could not be removed between tests \(EPERM\)/,
+      `the hook did not give up at all, so this run proves nothing:\n${run.out}`
+    );
+    assert.strictEqual(run.status, 0, `a green file was failed by its cleanup:\n${run.out}`);
+    assert.strictEqual(fs.existsSync(run.made), false, `${run.made} outlived the run that made it`);
+    assert.deepStrictEqual(run.left, []);
+  });
+
+  // What that is worth. The same hook, giving up the same way, on a directory
+  // that never went through tempDir(): nothing removes it and the file is still
+  // green. So the coverage is what makes the softening safe, and a hook softened
+  // over a directory the helper does not know about is a silent leak.
+  it('and the same hook leaks when the directory did not come from the helper', () => {
+    const run = runFixture(givesUpViaRawMkdtemp());
+
+    reallyMadeOne(run);
+    assert.strictEqual(run.status, 0, run.out);
+    assert.strictEqual(
+      fs.existsSync(run.made),
+      true,
+      'a raw mkdtempSync was cleaned up by something, so the check above proves nothing'
+    );
+    assert.deepStrictEqual(run.left, [path.basename(run.made)]);
+    fs.rmSync(run.made, { recursive: true, force: true });
+  });
+
+  it('and that second removal fails the file when it cannot remove', () => {
+    const patched = runFixture(secondRemovalFails(true));
+    const plain = runFixture(secondRemovalFails(false));
+
+    // The fixture has to be green without the patch, or the failure below would
+    // be the fixture's own and not the hook's.
+    assert.strictEqual(plain.status, 0, `the unpatched fixture was not green:\n${plain.out}`);
+    assert.notStrictEqual(patched.status, 0, `a removal that failed did not fail the file:\n${patched.out}`);
+    assert.match(patched.out, /temporary directories this file could not remove/, patched.out);
+    assert.match(patched.out, /still held by something/, patched.out);
+  });
+});

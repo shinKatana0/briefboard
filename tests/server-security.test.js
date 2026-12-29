@@ -1,7 +1,7 @@
 'use strict';
 
 // Security-hardening integration tests for server/server.js (T-0060):
-//   - loopback bind by default, opt-in public bind via HOST/AGENTBOARD_HOST
+//   - loopback bind by default, opt-in public bind via AGENTBOARD_HOST
 //   - CSRF guard (Origin/Referer vs Host) on POST /api/task/:id/{cancel,open,start}
 //   - concurrent SSE connection limit (MAX_SSE_CLIENTS)
 //   - headersTimeout / requestTimeout are set
@@ -23,6 +23,7 @@ const { fetch } = require('./helpers/bounded.js');
 const { readJson, answerOf } = require('./helpers/response.js');
 const { startBoard } = require('./helpers/board.js');
 const { tempDir } = require('./helpers/tmp.js');
+const { removeOrReport } = require('./helpers/rm.js');
 
 // ---------- fixture helpers ----------
 
@@ -68,7 +69,7 @@ async function setupServer(backlog, extraEnv) {
 
 afterEach(async () => {
   while (activeServers.length) await activeServers.pop().stop();
-  while (activeRoots.length) fs.rmSync(activeRoots.pop(), { recursive: true, force: true });
+  while (activeRoots.length) removeOrReport(activeRoots.pop());
 });
 
 // ---------- default loopback bind ----------
@@ -76,9 +77,10 @@ afterEach(async () => {
 describe('default bind is loopback', () => {
   it('binds to 127.0.0.1 (not 0.0.0.0/::) when no HOST env is set', async () => {
     const { server } = await setupServer(sampleBacklog());
-    // The startup log echoes server.address().address on a `bound:` line.
-    const boundLine = server.getStdout().split('\n').find((l) => l.startsWith('bound:'));
-    assert.ok(boundLine, `expected a "bound:" line, got: ${JSON.stringify(server.getStdout())}`);
+    // The startup log echoes server.address().address on a `bound:` line, and
+    // that line is waited for rather than read: startBoard() promises the port
+    // and nothing about the rest of the banner (T-0352).
+    const [boundLine] = await server.waitForStdout(/^bound:.*$/m);
     const addr = boundLine.replace('bound:', '').trim().split(':')[0];
     assert.strictEqual(addr, '127.0.0.1');
     assert.notStrictEqual(addr, '0.0.0.0');
@@ -88,22 +90,88 @@ describe('default bind is loopback', () => {
 });
 
 describe('opt-in public bind', () => {
-  it('HOST=0.0.0.0 overrides the bind and logs a network-exposure warning', async () => {
-    const { server } = await setupServer(sampleBacklog(), { HOST: '0.0.0.0' });
-    const boundLine = server.getStdout().split('\n').find((l) => l.startsWith('bound:'));
-    assert.ok(boundLine);
+  it('AGENTBOARD_HOST=0.0.0.0 overrides the bind and logs a network-exposure warning', async () => {
+    const { server } = await setupServer(sampleBacklog(), { AGENTBOARD_HOST: '0.0.0.0' });
+    const [boundLine] = await server.waitForStdout(/^bound:.*$/m);
     const addr = boundLine.replace('bound:', '').trim().split(':')[0];
     assert.strictEqual(addr, '0.0.0.0');
     assert.match(server.getStderr(), /WARNING/);
     assert.match(server.getStderr(), /0\.0\.0\.0/);
   });
+});
 
-  it('AGENTBOARD_HOST=0.0.0.0 also overrides the bind and warns', async () => {
+// ---------- a bare HOST does not decide the bind (T-0395) ----------
+
+// AGENTBOARD_HOST is briefboard's own name and is chosen for it; HOST is set by
+// tcsh and csh per shell, and by CI images and toolchain wrappers, so it arrives
+// set by someone who never meant it for this program. It used to win over
+// AGENTBOARD_HOST and move the board off loopback — the same move that turns
+// hostAllowed() off for every request. Now it is held and reported instead.
+describe('a bare HOST is reported rather than obeyed (T-0395)', () => {
+  // Waited for by the parts that carry the meaning: which variable was held,
+  // what its value was, and the name of the one that works.
+  const NOTE_RE = /^note: +HOST=0\.0\.0\.0 is set and briefboard does not read it\b.*AGENTBOARD_HOST/m;
+  // The banner's last stdout line is not fixed (T-0352), and this note is
+  // printed after all of them — so "no note was printed" cannot be settled by
+  // waiting for a later line. It needs the end of the stream, and the board's
+  // exit is that end.
+  async function outputAfterExit(server) {
+    await server.stop();
+    await server.drained();
+    return { stdout: server.getStdout(), stderr: server.getStderr() };
+  }
+
+  it('HOST=0.0.0.0 alone leaves the board on loopback and says so, naming AGENTBOARD_HOST', async () => {
+    const { server } = await setupServer(sampleBacklog(), { HOST: '0.0.0.0' });
+    const [boundLine] = await server.waitForStdout(/^bound:.*$/m);
+    assert.strictEqual(boundLine.replace('bound:', '').trim().split(':')[0], '127.0.0.1');
+
+    const [note] = await server.waitForStdout(NOTE_RE);
+    assert.match(note, /set AGENTBOARD_HOST/, note);
+
+    // Nothing was exposed, so there is nothing to warn about: the note and the
+    // exposure WARNING are the two halves of one answer and never both true.
+    const { stderr } = await outputAfterExit(server);
+    assert.doesNotMatch(stderr, /WARNING/, stderr);
+  });
+
+  it('AGENTBOARD_HOST=0.0.0.0 alone binds off loopback, warns, and mentions no HOST', async () => {
     const { server } = await setupServer(sampleBacklog(), { AGENTBOARD_HOST: '0.0.0.0' });
-    const boundLine = server.getStdout().split('\n').find((l) => l.startsWith('bound:'));
-    assert.ok(boundLine);
+    const [boundLine] = await server.waitForStdout(/^bound:.*$/m);
     assert.strictEqual(boundLine.replace('bound:', '').trim().split(':')[0], '0.0.0.0');
-    assert.match(server.getStderr(), /WARNING/);
+
+    const { stdout, stderr } = await outputAfterExit(server);
+    assert.match(stderr, /WARNING: bound to non-loopback host 0\.0\.0\.0/, stderr);
+    assert.doesNotMatch(stdout, /^note: +HOST=/m, stdout);
+  });
+
+  it('both set: AGENTBOARD_HOST decides, and no note is printed about the HOST it beat', async () => {
+    // The discriminating pair: HOST asks for the public bind and AGENTBOARD_HOST
+    // for loopback. Under the old precedence HOST won and this board came up on
+    // 0.0.0.0.
+    const { server } = await setupServer(sampleBacklog(), {
+      HOST: '0.0.0.0',
+      AGENTBOARD_HOST: '127.0.0.1',
+    });
+    const [boundLine] = await server.waitForStdout(/^bound:.*$/m);
+    assert.strictEqual(boundLine.replace('bound:', '').trim().split(':')[0], '127.0.0.1');
+
+    const { stdout, stderr } = await outputAfterExit(server);
+    assert.doesNotMatch(stdout, /^note: +HOST=/m, stdout);
+    assert.doesNotMatch(stderr, /WARNING/, stderr);
+  });
+
+  it('a loopback HOST is not worth a line: it would have bound where the default binds', async () => {
+    // Every csh user has HOST set. A notice for a value that changes nothing
+    // would be on their terminal at every start, and would teach them to read
+    // past the one that matters.
+    const { server } = await setupServer(sampleBacklog(), { HOST: 'localhost' });
+    const [boundLine] = await server.waitForStdout(/^bound:.*$/m);
+    assert.strictEqual(boundLine.replace('bound:', '').trim().split(':')[0], '127.0.0.1');
+
+    const { stdout, stderr } = await outputAfterExit(server);
+    assert.doesNotMatch(stdout, /^note: +HOST=/m, stdout);
+    assert.doesNotMatch(stderr, /WARNING/, stderr);
   });
 });
 
@@ -242,7 +310,7 @@ describe('the Host header is checked against the address the board bound (T-0226
   // board is reachable by name from the network already and warns about it at
   // start-up, so there is no set of names to check against and none is invented.
   it('a public bind accepts any Host, and the start-up warning says so', async () => {
-    const { server } = await setupServer(sampleBacklog(), { HOST: '0.0.0.0' });
+    const { server } = await setupServer(sampleBacklog(), { AGENTBOARD_HOST: '0.0.0.0' });
 
     const res = await askWithHost(server.port, { host: 'anything.example', origin: 'http://anything.example' });
     assert.strictEqual(res.status, 200, res.body);

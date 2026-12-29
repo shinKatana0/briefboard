@@ -972,3 +972,372 @@ describe('the option is offered where the others are (T-0281)', () => {
     }
   });
 });
+
+// T-0529. Chrome's --window-size names an OUTER window and a window has a
+// minimum width, so a capture has never been taken at the width it was asked
+// for. Measured twice on Windows 11 (Chrome 151), by two sessions independently:
+//
+//   --width 1440 -> the page laid out at 1422   --width 522 -> 504
+//   --width  900 ->                       882   --width 504 -> 504
+//   --width  620 ->                       602   --width 390 -> 504
+//
+// Two different things are in that table and only one of them is dangerous. The
+// ~18px lost to the window frame is there at every width and takes nothing away:
+// the page is NARROWER than the picture, so all of the board is in it. Below the
+// floor the page is WIDER than the picture, and the png is then a crop in which
+// every line of text runs off the right-hand edge exactly the way a
+// horizontal-overflow defect does — two sessions read one that way. The tests
+// below are about the tool never again reporting the second as a plain success.
+
+// A file with a valid PNG signature and IHDR and nothing after it. pngSize reads
+// 24 bytes and stops, so this is the whole of what it can see — and the browser
+// test at the bottom runs the same reader over a png Chrome wrote, so this
+// fixture is not the only thing those assertions rest on.
+function pngHeaderFile(dir, name, width, height) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, pngHeader(width, height));
+  return file;
+}
+
+function pngHeader(width, height) {
+  const head = Buffer.alloc(24);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(head, 0);
+  head.writeUInt32BE(13, 8);
+  head.write('IHDR', 12, 'latin1');
+  head.writeUInt32BE(width, 16);
+  head.writeUInt32BE(height, 20);
+  return head;
+}
+
+describe('the picture says how wide it is, and it is read rather than assumed (T-0529)', () => {
+  it('a png is measured from its own IHDR', () => {
+    const dir = tempDir('briefboard-shot-png-');
+    assert.deepStrictEqual(shot.pngSize(pngHeaderFile(dir, 'a.png', 777, 333)), { width: 777, height: 333 });
+    assert.deepStrictEqual(shot.pngSize(pngHeaderFile(dir, 'b.png', 390, 900)), { width: 390, height: 900 });
+  });
+
+  it('anything that is not a png is no measurement at all, rather than a wrong one', () => {
+    const dir = tempDir('briefboard-shot-nopng-');
+    const notPng = path.join(dir, 'c.png');
+    fs.writeFileSync(notPng, 'png');
+    assert.strictEqual(shot.pngSize(notPng), null, 'a stub file must not be read as a picture');
+    const truncated = path.join(dir, 'd.png');
+    fs.writeFileSync(truncated, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    assert.strictEqual(shot.pngSize(truncated), null);
+    assert.strictEqual(shot.pngSize(path.join(dir, 'nothing-here.png')), null);
+  });
+});
+
+describe('the ~18px every capture loses cannot be mistaken for a crop (T-0529)', () => {
+  // The measured table above, in the shape the verdict sees it: the picture is
+  // written at the width that was asked for, and the page came out 18px inside
+  // it. Not one of these may warn — an exact-match rule would fail every capture
+  // ever taken, and a tolerance would be a number bounding the window frame
+  // while pretending to bound the crop.
+  const frame = [
+    { asked: 1440, page: 1422 },
+    { asked: 1400, page: 1382 },
+    { asked: 900, page: 882 },
+    { asked: 620, page: 602 },
+    { asked: 522, page: 504 },
+  ];
+  for (const { asked, page } of frame) {
+    it(`--width ${asked} laid out at ${page} is a whole picture, not a crop`, () => {
+      const verdict = shot.viewportVerdict({
+        requested: { width: asked, height: 900 },
+        page: { width: page, height: 804, ratio: 1 },
+        image: { width: asked, height: 900 },
+      });
+      assert.strictEqual(verdict.crop, null, `${asked}px asked, ${page}px laid out: nothing of the board is missing`);
+    });
+  }
+
+  it('a page exactly as wide as the picture is not a crop either', () => {
+    const verdict = shot.viewportVerdict({
+      requested: { width: 504, height: 900 },
+      page: { width: 504, height: 804, ratio: 1 },
+      image: { width: 504, height: 900 },
+    });
+    assert.strictEqual(verdict.crop, null);
+  });
+
+  it('a page the browser refused to make narrow is a crop, and says how much is gone', () => {
+    const verdict = shot.viewportVerdict({
+      requested: { width: 390, height: 900 },
+      page: { width: 504, height: 804, ratio: 1 },
+      image: { width: 390, height: 900 },
+    });
+    assert.deepStrictEqual(verdict.crop, { requested: 390, page: 504, image: 390, hidden: 114 });
+  });
+
+  it('the png counts device pixels and the page CSS pixels, so the ratio is divided out', () => {
+    // The same 390px window at ratio 2: the file is 780px across and hides
+    // exactly as much of the board as the 390px one did. Compared raw, 780 > 504
+    // would have called this a whole picture.
+    const verdict = shot.viewportVerdict({
+      requested: { width: 390, height: 900 },
+      page: { width: 504, height: 804, ratio: 2 },
+      image: { width: 780, height: 1800 },
+    });
+    assert.deepStrictEqual(verdict.crop, { requested: 390, page: 504, image: 390, hidden: 114 });
+  });
+
+  it('a page that never reported is not guessed at', () => {
+    const verdict = shot.viewportVerdict({
+      requested: { width: 390, height: 900 },
+      page: null,
+      image: { width: 390, height: 900 },
+    });
+    assert.strictEqual(verdict.crop, null);
+  });
+});
+
+describe('what a run says about its own viewport (T-0529)', () => {
+  it('the size reported is the one the page measured, not the one that was asked for', () => {
+    const line = shot.capturedLine('en', { width: 1440, height: 900 }, { width: 1422, height: 804, ratio: 1 });
+    assert.match(line, /captured the board at 1422x804/, 'the measured size is the claim');
+    assert.match(line, /asked for 1440x900/, 'and the request is named too, or the log cannot be read back');
+    assert.ok(line.indexOf('1422') < line.indexOf('1440'), 'the measured size comes first, because it is the picture');
+  });
+
+  it('a size that was honoured exactly is said once, not twice', () => {
+    const line = shot.capturedLine('ja', { width: 504, height: 900 }, { width: 504, height: 900, ratio: 1 });
+    assert.match(line, /captured the board at 504x900, lang=ja$/);
+  });
+
+  it('a page that said nothing is reported as not measured, never filled in from the request', () => {
+    const line = shot.capturedLine('en', { width: 1400, height: 900 }, null);
+    assert.match(line, /did not report the viewport/, 'silence has to read as silence');
+    assert.match(line, /as requested/, 'and the number shown has to be labelled as the request');
+  });
+
+  it('the crop is explained as a crop, in the words the two misreadings needed', () => {
+    const crop = { requested: 390, page: 504, image: 390, hidden: 114 };
+    const message = shot.cropMessage(crop, { kept: false });
+    assert.match(message, /390/, 'the width that was asked for');
+    assert.match(message, /504/, 'the width the board was laid out at');
+    assert.match(message, /114/, 'and how much of it is not in the picture');
+    assert.match(message, /not a horizontal-overflow defect/, 'the half that misled two sessions');
+    assert.match(message, /--allow-crop/, 'the way to take it anyway has to be in the message');
+    assert.match(message, /No picture was kept/);
+    assert.match(shot.cropMessage(crop, { kept: true }), /kept because --allow-crop/);
+  });
+
+  it('--allow-crop is offered where the other options are, and the usage stays one screen', () => {
+    const res = runCli(['--help']);
+    assert.strictEqual(res.status, 0);
+    assert.match(res.stdout, /--allow-crop/);
+    const lines = res.stdout.replace(/\s+$/, '').split('\n').length;
+    assert.ok(lines <= 20, `the usage is ${lines} lines, which is no longer one screen:\n${res.stdout}`);
+  });
+});
+
+// The pipeline, with the browser replaced by something that does what one does:
+// asks for the page, tells the proxy how big its viewport came out — over the
+// real path, through the real proxy — and writes a png of the size Chrome writes,
+// which is the window that was asked for. What this stub cannot show is that a
+// browser clamps at all; the browser tests below are where that is measured.
+function stubBrowser({ page, imageWidth, imageHeight = 900 }) {
+  return async ({ url, out: file }) => {
+    await (await fetch(url)).text();
+    if (page) {
+      const query = `w=${page.width}&h=${page.height}&r=${page.ratio || 1}`;
+      await fetch(new URL(`${shot.VIEWPORT_PATH}?${query}`, url));
+    }
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, pngHeader(imageWidth, imageHeight));
+  };
+}
+
+describe('a capture of a page wider than itself is not kept (T-0529)', () => {
+  it('the width that could not be honoured fails the run and takes the picture with it', async () => {
+    const project = makeProject();
+    const out = path.join(tempDir('briefboard-shot-crop-'), 'narrow.png');
+    await assert.rejects(
+      () =>
+        shot.run({
+          argv: ['--width', '390', '--height', '900', '--out', out, '--browser', BROWSER],
+          env: { ...process.env, AGENTBOARD_ROOT: project },
+          capture: stubBrowser({ page: { width: 504, height: 804 }, imageWidth: 390 }),
+          log: () => {},
+          warn: () => {},
+        }),
+      /was not honoured[\s\S]*not a horizontal-overflow defect/
+    );
+    assert.ok(!fs.existsSync(out), 'a crop must not be left behind to be read later as evidence');
+  });
+
+  it('--allow-crop keeps it, and says on stderr what it is', async () => {
+    const project = makeProject();
+    const out = path.join(tempDir('briefboard-shot-cropok-'), 'narrow.png');
+    const lines = [];
+    const warnings = [];
+    const result = await shot.run({
+      argv: ['--width', '390', '--height', '900', '--allow-crop', '--out', out, '--browser', BROWSER],
+      env: { ...process.env, AGENTBOARD_ROOT: project },
+      capture: stubBrowser({ page: { width: 504, height: 804 }, imageWidth: 390 }),
+      log: (line) => lines.push(String(line)),
+      warn: (line) => warnings.push(String(line)),
+    });
+    assert.ok(fs.existsSync(out), '--allow-crop is the whole point of the flag');
+    assert.deepStrictEqual(result.crop, { requested: 390, page: 504, image: 390, hidden: 114 });
+    assert.strictEqual(warnings.length, 1, 'the warning is loud, and it is on stderr');
+    assert.match(warnings[0], /^briefboard: --width 390 was not honoured/);
+    assert.match(warnings[0], /not a horizontal-overflow defect/);
+    assert.ok(
+      lines.some((l) => /captured the board at 504x804.*asked for 390x900/.test(l)),
+      `the success line has to name the page's own size:\n${lines.join('\n')}`
+    );
+  });
+
+  it('an ordinary capture reports the size it measured and warns about nothing', async () => {
+    const project = makeProject();
+    const out = path.join(tempDir('briefboard-shot-wide-'), 'wide.png');
+    const lines = [];
+    const warnings = [];
+    const result = await shot.run({
+      argv: ['--width', '1440', '--height', '900', '--out', out, '--browser', BROWSER],
+      env: { ...process.env, AGENTBOARD_ROOT: project },
+      capture: stubBrowser({ page: { width: 1422, height: 804 }, imageWidth: 1440 }),
+      log: (line) => lines.push(String(line)),
+      warn: (line) => warnings.push(String(line)),
+    });
+    assert.strictEqual(result.crop, null, 'the 18px frame is not a crop and must never warn');
+    assert.deepStrictEqual(result.viewport, { width: 1422, height: 804, ratio: 1 });
+    assert.deepStrictEqual(result.requested, { width: 1440, height: 900 });
+    assert.deepStrictEqual(warnings, []);
+    assert.ok(
+      lines.some((l) => /captured the board at 1422x804.*asked for 1440x900/.test(l)),
+      `the measured size is what a capture claims:\n${lines.join('\n')}`
+    );
+  });
+
+  it('a page that never reported its viewport is said to have said nothing', async () => {
+    const project = makeProject();
+    const out = path.join(tempDir('briefboard-shot-mute-'), 'mute.png');
+    const lines = [];
+    const result = await shot.run({
+      argv: ['--width', '1400', '--out', out, '--browser', BROWSER],
+      env: { ...process.env, AGENTBOARD_ROOT: project },
+      capture: stubBrowser({ page: null, imageWidth: 1400 }),
+      log: (line) => lines.push(String(line)),
+      warn: () => {},
+    });
+    assert.strictEqual(result.viewport, null);
+    assert.strictEqual(result.crop, null, 'a viewport nobody measured is not evidence of a crop either');
+    assert.ok(
+      lines.some((l) => /did not report the viewport/.test(l)),
+      `silence has to be printed as silence:\n${lines.join('\n')}`
+    );
+  });
+});
+
+// The half a stub cannot reach: that a real browser refuses a window this narrow
+// at all, and that the size the page reports is the page's own and not an echo
+// of the request. Skipped with a reason where no browser is found, as every
+// other browser-dependent test in this repository is.
+describe('the refusal is proved against a real browser, not a stand-in (T-0529)', () => {
+  const CAPTURE_MS = 120000;
+  // Below any window a desktop browser is known to draw: this machine's floor is
+  // 504 CSS px, and neither a device scale factor nor --headless=old moved it
+  // under 479. If some browser somewhere does open a 200px window then there is
+  // no crop to guard, and the test says so instead of failing on the machine.
+  const BELOW_ANY_FLOOR = 200;
+
+  it('a width the browser will not open is refused, and no picture is left', { timeout: CAPTURE_MS }, async (t) => {
+    const browser = shot.findBrowser();
+    if (!browser) {
+      t.skip('no Chrome or Edge found on this machine (tools/screenshot.mjs findBrowser())');
+      return;
+    }
+    const project = makeProject();
+    const out = path.join(tempDir('briefboard-shot-real-narrow-'), 'narrow.png');
+    let refusal = null;
+    try {
+      const result = await shot.run({
+        argv: ['--width', String(BELOW_ANY_FLOOR), '--height', '900', '--out', out, '--browser', browser],
+        env: { ...process.env, AGENTBOARD_ROOT: project },
+        log: () => {},
+        warn: () => {},
+      });
+      // Not refused means this browser really did open the window. There is then
+      // nothing here to guard, and what is left to check is that the run was
+      // honest about it anyway.
+      assert.strictEqual(result.crop, null);
+      assert.ok(result.viewport, 'the page has to report its viewport on every run');
+      assert.ok(
+        result.viewport.width <= shot.pngSize(result.file).width,
+        'a run that was not refused cannot have a page wider than its picture'
+      );
+      t.skip(`this browser opened a ${result.viewport.width}px window, so the crop this guards cannot be made here`);
+      return;
+    } catch (err) {
+      refusal = err;
+    }
+    assert.match(refusal.message, /--width 200 was not honoured/);
+    assert.match(refusal.message, /not a horizontal-overflow defect/);
+    assert.match(refusal.message, /--allow-crop/);
+    assert.ok(!fs.existsSync(out), `the crop must not be left behind:\n${refusal.message}`);
+
+    // And with the flag the same capture is kept, warned about, and reports a
+    // page wider than the 200 that was asked for — which is the one thing an
+    // echo of the request could not produce.
+    const kept = path.join(tempDir('briefboard-shot-real-cropok-'), 'narrow.png');
+    const warnings = [];
+    const result = await shot.run({
+      argv: [
+        '--width',
+        String(BELOW_ANY_FLOOR),
+        '--height',
+        '900',
+        '--allow-crop',
+        '--out',
+        kept,
+        '--browser',
+        browser,
+      ],
+      env: { ...process.env, AGENTBOARD_ROOT: project },
+      log: () => {},
+      warn: (line) => warnings.push(String(line)),
+    });
+    assert.ok(fs.existsSync(kept));
+    assert.ok(result.crop, '--allow-crop keeps the picture; it does not make the crop go away');
+    assert.ok(
+      result.viewport.width > BELOW_ANY_FLOOR,
+      `the page reported ${result.viewport.width}px for a ${BELOW_ANY_FLOOR}px request; that gap is the crop`
+    );
+    assert.strictEqual(warnings.length, 1);
+    assert.match(warnings[0], /not a horizontal-overflow defect/);
+    // The same reader the header fixture above stands in for, over a png Chrome
+    // actually wrote.
+    const image = shot.pngSize(kept);
+    assert.deepStrictEqual(image, { width: BELOW_ANY_FLOOR, height: 900 }, 'the picture is the window asked for');
+    assert.strictEqual(result.crop.hidden, result.viewport.width - image.width);
+  });
+
+  it('a width it will open is not warned about, whatever the window frame costs', { timeout: CAPTURE_MS }, async (t) => {
+    const browser = shot.findBrowser();
+    if (!browser) {
+      t.skip('no Chrome or Edge found on this machine (tools/screenshot.mjs findBrowser())');
+      return;
+    }
+    const project = makeProject();
+    const out = path.join(tempDir('briefboard-shot-real-wide-'), 'wide.png');
+    const warnings = [];
+    const result = await shot.run({
+      argv: ['--width', '1440', '--height', '900', '--out', out, '--browser', browser],
+      env: { ...process.env, AGENTBOARD_ROOT: project },
+      log: () => {},
+      warn: (line) => warnings.push(String(line)),
+    });
+    assert.strictEqual(result.crop, null, 'the frame shortfall must not warn — it takes nothing off the picture');
+    assert.deepStrictEqual(warnings, []);
+    assert.ok(result.viewport, 'the viewport has to be measured on an ordinary capture too');
+    assert.ok(result.viewport.width > 0 && result.viewport.height > 0);
+    const image = shot.pngSize(out);
+    assert.ok(
+      result.viewport.width <= image.width,
+      `the page (${result.viewport.width}px) cannot be wider than the picture (${image.width}px) here`
+    );
+  });
+});

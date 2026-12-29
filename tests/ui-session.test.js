@@ -15,6 +15,7 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
 const { loadUiScript, createSandbox, runInSandbox } = require('./helpers/ui-harness.js');
+const { CHANGED_FRAME_READS, SESSIONS_FRAME_READS } = require('./helpers/sse-frame-reads.js');
 
 const UI_SRC = loadUiScript();
 
@@ -304,12 +305,23 @@ describe('reading session state', () => {
     created[0].onmessage({ data: 'sessions' });
     await flush();
     const afterSessions = fetchMock.calls.slice(before).map((call) => call.url);
-    assert.deepStrictEqual(afterSessions, ['/api/sessions'], 'no board reload for a session event');
+    assert.deepStrictEqual(afterSessions, [...SESSIONS_FRAME_READS], 'no board reload for a session event');
 
     created[0].onmessage({ data: 'changed' });
     await flush();
     const afterChanged = fetchMock.calls.slice(before + afterSessions.length).map((call) => call.url);
-    assert.deepStrictEqual(afterChanged, ['/api/board']);
+    // The item store rides the same frame since T-0514: the nav's
+    // needs-decision count has to stop being right when the store does. The
+    // decision store rides it too since T-0536 (track D.15) — an item that
+    // carries a decision no longer needs one, so a decision recorded elsewhere
+    // has to lower the count on this surface as well. One read of each, and no
+    // third store.
+    //
+    // The list is defined once in helpers/sse-frame-reads.js: ui-exit.test.js
+    // asserts it too, and the two copies drifted when only one was updated
+    // (T-0545). Sorted here because THIS question is which event causes which
+    // reload, not the order the reads leave in.
+    assert.deepStrictEqual(afterChanged.slice().sort(), CHANGED_FRAME_READS.slice().sort());
   });
 });
 
@@ -664,8 +676,10 @@ describe('the review action on a card in review', () => {
   // T-0146: a review session that leaves the status untouched is the normal
   // outcome, while a briefing or worker session doing the same means trouble.
   // Said in advance, as a property, not as an excuse once the card has not moved.
-  it('says beforehand that the review session writes a verdict and sets no status', () => {
+  it('points to the session log and optional custom verdict without promising a status change', () => {
     const { html } = dialog({});
+    assert.ok(html.includes('Read the findings in the session log'));
+    assert.ok(html.includes('If a custom reviewer'));
     assert.ok(html.includes('appends a verdict to this description'));
     assert.ok(html.includes('It sets no status and merges nothing'));
     // The block is before the description, so it is read before the verdict is
@@ -1182,6 +1196,7 @@ function summary(over) {
       running: false,
       tokens: null,
       tokenSessions: 0,
+      tokensPartial: false,
       dropped: 0,
       complete: true,
       entries: [costRun()],
@@ -1287,11 +1302,31 @@ describe('what the card says a task took (T-0116)', () => {
     assert.ok(some.html.includes('from 1 of 2 sessions'));
   });
 
+  // T-0361. A count read off part of a log is a lower bound, and it used to be
+  // shown as the figure — measured on the card, 2 590 where 4 000 was spent.
+  // The number that is short has to say it is short on the card, in the same
+  // place and voice as the evicted-session line above; a wrong number that
+  // looks right is worse than no number.
+  it('says a token count is a lower bound when a log could not be read whole (T-0361)', () => {
+    const exact = dialog(summary({ tokens: 4000, tokenSessions: 1 }));
+    assert.ok(!exact.html.includes('At least'), 'a count read whole claims nothing extra');
+
+    const short = dialog(summary({ tokens: 2590, tokenSessions: 1, tokensPartial: true }));
+    assert.ok(short.html.includes('tokens: 2 590'), 'the number it has is still shown');
+    assert.ok(short.html.includes('At least'), short.html);
+    assert.ok(short.html.includes('too large to be read whole'), short.html);
+  });
+
+  it('and says nothing of the sort when there is no number to qualify (T-0361)', () => {
+    const none = dialog(summary({ tokens: null, tokenSessions: 0, tokensPartial: true }));
+    assert.ok(!none.html.includes('At least'), none.html);
+  });
+
   it('the cost strings exist and differ in all three languages', () => {
     const { result } = run(`(function () {
       var keys = ['cost_title', 'cost_sessions', 'cost_total', 'cost_so_far', 'cost_kind_briefing',
         'cost_kind_worker', 'cost_exit', 'cost_dur_h', 'cost_dur_m', 'cost_dur_s', 'cost_tokens',
-        'cost_tokens_some', 'cost_partial'];
+        'cost_tokens_some', 'cost_tokens_partial', 'cost_partial'];
       var out = {};
       ['en', 'ru', 'ja'].forEach(function (l) {
         lang = l;

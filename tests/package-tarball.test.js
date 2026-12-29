@@ -36,6 +36,14 @@ const ALWAYS_PACKED = [/^package\.json$/, /^README/, /^LICEN[SC]E/];
 // RELEASING.md — so in the public tree it is skipped with a reason the reporter
 // prints, rather than passing over two paths that cannot be packed because they
 // do not exist.
+// T-0492: the external producer contract is the one path under `doc/` that is
+// deliberately shipped — it is added to `files` on purpose, precisely so a
+// producer outside this repository can read it without this repository's
+// private tree. Named here rather than loosening the `doc/` rule itself,
+// which stays a blanket refusal for everything else under it (the backlog,
+// its archive, the briefs, the track plan).
+const SHIPPED_EXCEPTIONS = ['doc/producer-contract.md'];
+
 const FORBIDDEN = {
   'the maintainer\'s files': {
     'doc/': 'the backlog, its archive and the briefs',
@@ -67,9 +75,7 @@ before(() => {
     timeout: 120000,
   });
   assert.strictEqual(res.status, 0, `npm pack failed: ${res.stderr || res.error}`);
-  const report = JSON.parse(res.stdout)[0];
-  assert.ok(Array.isArray(report.files), 'npm pack --json must report the packed files');
-  packed = report.files.map((f) => f.path);
+  packed = require('./helpers/packed-files.js')(res.stdout, pkg);
 });
 
 /** Does an entry of the `files` allowlist cover this path? A bare name is a directory. */
@@ -102,7 +108,7 @@ describe('the published tarball carries the allowlist and nothing else (T-0239)'
           fs.existsSync(path.join(ROOT, prefix)),
           `${prefix} is not in this checkout, so "npm did not pack it" would prove nothing about ${what}`
         );
-        const hits = packed.filter((f) => f === prefix || f.startsWith(prefix));
+        const hits = packed.filter((f) => (f === prefix || f.startsWith(prefix)) && !SHIPPED_EXCEPTIONS.includes(f));
         assert.deepStrictEqual(hits, [], `${what} must not ship: ${hits.join(', ')}`);
       }
     });

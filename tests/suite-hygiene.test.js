@@ -199,6 +199,47 @@ describe('the scan reads code, not the prose around it (T-0138)', () => {
     assert.strictEqual(fetchCalls('s.split(/[/]/); await fetch(b);').length, 1);
   });
 
+  // T-0533. A template literal is two things at once, and both halves are
+  // asserted here because getting either wrong is a wrong answer about a file.
+  // Its TEXT is string content — `main` went red on a `//` line inside a page
+  // snippet, whose fetch() counted as a call for a file that makes no request.
+  // Its `${...}` is code, and that is the direction nobody had tested: emptying
+  // a template wholesale would clear the red and hide every real call written
+  // in a hole. Fixtures stay quoted strings, per the note above this describe.
+  it('a call named in a comment inside a template literal is not a call', () => {
+    assert.deepStrictEqual(
+      fetchCalls('const s = `(function(){\n  // loadAttention() evaluates fetch() first\n  go();\n})()`;'),
+      []
+    );
+  });
+
+  it('and neither is one written in the text a template holds', () => {
+    // The page runs that text; this file does not, and it could not put a
+    // deadline on it if it wanted to — bounded.js is a node module and the
+    // snippet is evaluated in a browser. Quoted prose is read the same way.
+    assert.deepStrictEqual(fetchCalls('const snippet = `fetch(u).then(done)`;'), []);
+  });
+
+  it('but a call in a template HOLE is a call, however deeply nested', () => {
+    assert.strictEqual(fetchCalls('const body = `x ${await fetch(url)} y`;').length, 1);
+    assert.strictEqual(
+      fetchCalls('const rows = `<ul>${rs.map((r) => `<li>${await fetch(r)}</li>`).join("")}</ul>`;').length,
+      1
+    );
+  });
+
+  it('and a template literal does not swallow the code that follows it', () => {
+    assert.strictEqual(fetchCalls('const s = `// fetch(a)`; await fetch(b);').length, 1);
+  });
+
+  it('a template read as prose still occupies the lines it spanned', () => {
+    // Offsets are not promised; line breaks are, and a scan that reports a
+    // line number reports the wrong one if a page snippet collapses to nothing.
+    const src = 'a\nconst s = `one\ntwo\nthree`;\nb';
+    const lines = (text) => text.split('\n').length;
+    assert.strictEqual(lines(stripProse(src, { emptyStrings: true })), lines(src));
+  });
+
   it('the unread-pipe scan ignores a comment too', () => {
     // Spelled in pieces so this file does not match its own pattern.
     const opt = 'stdio' + ": ['ignore', 'pipe', 'pipe']";
@@ -385,6 +426,19 @@ describe('no test board competes for the human port range (T-0139)', () => {
 // through tests/helpers/rm.js would need an exception for each teardown that has
 // never had a process holding its directory — the guard-with-ten-exceptions
 // T-0189 concluded is dead.
+//
+// T-0450 asked again, over eleven files that all had that plain call, and the
+// answer is still no — now for a reason a text rule cannot get around. Whether
+// such a call is right does not depend on how it is spelled: it depends on
+// whether the directory came from tempDir(), so that helpers/tmp.js removes it
+// again and throws, and on whether the hook runs between tests or after them.
+// Ten of the eleven were softened on the first count; the eleventh (csp.test.js)
+// keeps the identical spelling because it is the file's own `after()`, running
+// after tmp.js's has already removed the root. So a ban on the shape would have
+// been born with an exception, and the property worth checking — that a removal
+// is covered by a second one — is not in the text at all. What asserts it
+// instead is behaviour: tests/temp-dirs.test.js runs a fixture whose hook gives
+// up and checks that the directory is gone all the same.
 const IMAGINARY_BUDGET = /(?<![\w$])(?:maxRetries|retryDelay)\s*:/;
 // The one file allowed to write it: tests/rm-helper.test.js IS the measurement
 // this rule rests on, and asserts that the call throws with the budget unspent.
@@ -396,11 +450,13 @@ const OWNS_THE_RM_MEASUREMENT = 'tests/rm-helper.test.js';
 // cost two tests: one waited out its 30 s and one asserted true !== false; with
 // the board's own isProcessAlive() the same two are green in 8 s.
 const RAW_LIVENESS = /(?<![.\w$])process\.kill\(\s*[^,()]+,\s*0\s*\)/;
-// tests/leftovers.test.js STAGES a zombie, and proves the staging with the very
+// tests/helpers/zombie.js STAGES a zombie, and proves the staging with the very
 // check the product stopped trusting — `kill(pid, 0)` still succeeding for it is
-// how that test avoids passing vacuously. Everything else in the file goes
-// through isProcessAlive().
-const STAGES_A_ZOMBIE = 'tests/leftovers.test.js';
+// how a test of that case avoids passing vacuously. It is a helper and not a
+// test file precisely so this stays ONE name: a second file needing a zombie
+// (tests/process-states.test.js, T-0359) took the staging from there rather than
+// adding itself here, and a rule with a list of exemptions is a dead rule.
+const STAGES_A_ZOMBIE = 'tests/helpers/zombie.js';
 
 // Both patterns have to be spelled here in order to be looked for, and a regex
 // literal is code to `stripProse` — hence this file's own exclusion, the same
@@ -564,5 +620,79 @@ describe('the pacing hook has one home (T-0311, T-0335)', () => {
       !MACROTASK_HOOK.test('beforeEach(async () => {\n  await board.stop();\n});'),
       'and it must not match every beforeEach in the suite'
     );
+  });
+});
+
+// T-0347. briefboard can now be pointed at an OpenAI-compatible model server,
+// and a real one runs on the machine this was written on, at the port below. CI
+// has none and never will, so a test that reaches for it is green here and red
+// there — and the usual repair, skipping the case when the service is absent, is
+// worse: a suite that skips on the machine without the service is green in both
+// places and checks the feature in neither. That is T-0335 with a service in
+// place of a Node version.
+//
+// Both halves are structural because both are invisible in a green run: nothing
+// in a passing suite says whether a case ran or excused itself.
+const OLLAMA_PORT = /(?<![\w.])11434(?![\w.])/;
+// Comments go, strings STAY: a dial is written as a string, so emptying strings
+// would delete the very thing being looked for. This file is excluded because it
+// has to spell the number in order to look for it, exactly as the 4571 scan and
+// the two patterns above exclude it.
+const dialledIn = (text) => OLLAMA_PORT.test(stripProse(text));
+
+// A case that excuses itself. `it.skip`, `describe.skip` and the `{ skip: … }`
+// option are the ways node:test offers, and the model client's tests are held to
+// using none of them — the suite's one legitimate skip is elsewhere
+// (tests/helpers/public-tree.js, a tree that is not an export).
+const SELF_EXCUSING = /(?<![.\w$])(?:it|test|describe)\.(?:skip|todo)\b|(?<![\w$])skip\s*:/;
+// Every test file about the model layer, and it is a LIST because slice B added
+// a second one (T-0350) and the evaluation harness a third (T-0357). Named here
+// rather than matched by a pattern over the directory: a rule that guessed which
+// files it covered would silently stop covering the next one that was named
+// differently, and this rule's whole value is that it holds for files nobody
+// remembers to check.
+const MODEL_TESTS = [
+  'tests/model-client.test.js',
+  'tests/acceptance-review.test.js',
+  'tests/eval-harness.test.js',
+];
+
+describe('no test reaches a real model server (T-0347)', () => {
+  for (const { name, text } of sources({ withBounded: true }).filter((f) => f.name !== SCANNER)) {
+    it(`${name} does not dial the port a local Ollama listens on`, () => {
+      assert.ok(
+        !dialledIn(text),
+        `${name} names port 11434 in code. Every model test runs against an in-process ` +
+          'fixture on a kernel-assigned port; CI has no Ollama, and a test that finds one ' +
+          'here proves nothing there'
+      );
+    });
+  }
+
+  for (const name of MODEL_TESTS) {
+    it(`${name} excuses no case for a missing service`, () => {
+      const file = sources().find((f) => f.name === name);
+      assert.ok(file, `${name} is gone; this rule has nothing left to hold`);
+      assert.ok(
+        !SELF_EXCUSING.test(stripProse(file.text)),
+        `${name} skips a case. A skip that depends on the machine is how a suite ` +
+          'goes green on the machine that wrote it and checks nothing anywhere else'
+      );
+    });
+  }
+
+  // Without these two the rules above pass just as well when the patterns have
+  // stopped matching the things they are named after.
+  it('the patterns match what they are named after', () => {
+    assert.ok(dialledIn("const url = 'http://127.0.0.1:11434/v1';"), 'a dial must be caught');
+    assert.ok(SELF_EXCUSING.test('it.skip("needs ollama", () => {});'), 'a skipped case must be caught');
+    assert.ok(SELF_EXCUSING.test('it("needs ollama", { skip: !hasOllama }, () => {});'), 'and so must the option');
+  });
+
+  it('and they do not match a mention of either', () => {
+    assert.ok(!dialledIn('// the default Ollama port is 11434, which nothing here dials'));
+    assert.ok(!dialledIn('const port = 114340;'), 'a longer number is a different number');
+    assert.ok(!SELF_EXCUSING.test('// nothing here is skipped'), 'a comment is not a skip');
+    assert.ok(!SELF_EXCUSING.test('const skipped = list.filter(Boolean);'), 'nor is a word starting with skip');
   });
 });

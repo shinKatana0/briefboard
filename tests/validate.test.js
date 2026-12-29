@@ -617,6 +617,95 @@ describe('validateBacklog() — synthetic fixtures', () => {
     });
   });
 
+  // T-0392. The labels rule above, applied to the other two fields parseBacklog
+  // filters entry by entry: a malformed `depends` or `briefs` entry is dropped
+  // on read and gone from the file on the next save, and until this rule nothing
+  // said a word. Kept apart from the broken-REFERENCE rules (4 and 6): a typo in
+  // an id and a pointer to a task that does not exist are two findings.
+  describe('malformed depends/briefs entries (T-0392)', () => {
+    const withField = (key, value) =>
+      [
+        '## T-0001 · Major · Task with a filtered field',
+        '- type: feature',
+        '- status: open',
+        '- created: 2026-01-01 00:00:00',
+        '- closed: —',
+        `- ${key}: ${value}`,
+        '',
+        '## T-0002 · Major · The prerequisite',
+        '- type: feature',
+        '- status: open',
+        '',
+      ].join('\n');
+
+    const errorsFor = (key, value) => validateBacklog(withField(key, value), makeTmpBriefDir([]), '');
+
+    it('says nothing about a depends line whose entries are all well-formed', () => {
+      assert.deepStrictEqual(errorsFor('depends', 'T-0002'), []);
+    });
+
+    it('and nothing about an empty depends line, which is an empty list', () => {
+      assert.deepStrictEqual(errorsFor('depends', ''), []);
+    });
+
+    it('reports a depends entry the parser cannot read, with the entry and the line', () => {
+      // Three digits: TASK_ID_RE wants four, so parseBacklog keeps only T-0002
+      // and the next save writes the task without the other prerequisite.
+      const errors = errorsFor('depends', 'T-007, T-0002');
+      assert.strictEqual(errors.length, 1, errors.join(' | '));
+      assert.match(errors[0], /^T-0001: unreadable depends entry "T-007" in "T-007, T-0002"/);
+      assert.match(errors[0], /T-NNNN/);
+      // And it is not silently swallowed by the parser's own view of the task.
+      assert.deepStrictEqual(parseBacklog(withField('depends', 'T-007, T-0002'))[0].depends, ['T-0002']);
+    });
+
+    it('reports a briefs entry the parser cannot read, the same way', () => {
+      const errors = errorsFor('briefs', 'T-0001-1');
+      assert.strictEqual(errors.length, 1, errors.join(' | '));
+      assert.match(errors[0], /^T-0001: unreadable briefs entry "T-0001-1" in "T-0001-1"/);
+      assert.match(errors[0], /T-NNNN-NN/);
+    });
+
+    it('reports a stray comma, naming the task and the line', () => {
+      const errors = errorsFor('depends', 'T-0002,');
+      assert.strictEqual(errors.length, 1, errors.join(' | '));
+      assert.match(errors[0], /^T-0001: empty depends entry in "T-0002,"/);
+    });
+
+    it('a well-formed depends naming a missing task is still a broken reference, in its own words', () => {
+      const errors = errorsFor('depends', 'T-9999');
+      assert.strictEqual(errors.length, 1, errors.join(' | '));
+      assert.match(errors[0], /^T-0001: depends on T-9999, which does not exist$/);
+      assert.ok(!/unreadable/.test(errors[0]), errors[0]);
+    });
+
+    it('a bad spelling and a bad reference on one line are two separate findings', () => {
+      const errors = errorsFor('depends', 'T-007, T-9999');
+      assert.strictEqual(errors.length, 2, errors.join(' | '));
+      const spelling = errors.find((e) => /unreadable/.test(e));
+      const reference = errors.find((e) => /does not exist/.test(e));
+      assert.ok(spelling, errors.join(' | '));
+      assert.ok(reference, errors.join(' | '));
+      assert.notStrictEqual(spelling, reference);
+      // Each says only its own thing. The spelling message quotes the whole raw
+      // line, T-9999 included, so what must not cross over is the WORDING: a
+      // typo in an id and a pointer to a task nobody filed stay two sentences.
+      assert.match(spelling, /^T-0001: unreadable depends entry "T-007" /);
+      assert.ok(!/does not exist/.test(spelling), spelling);
+      assert.match(reference, /^T-0001: depends on T-9999, which does not exist$/);
+    });
+
+    it('the archive is checked by the same rule, and named as the other file', () => {
+      const archived = withField('depends', 'T-007, T-0002')
+        .replace(/- status: open/g, '- status: done')
+        .replace('- closed: —', '- closed: 2026-01-02 00:00:00');
+      const errors = validateBacklog('# Backlog\n', makeTmpBriefDir([]), archived);
+      const spelling = errors.filter((e) => /unreadable/.test(e));
+      assert.strictEqual(spelling.length, 1, errors.join(' | '));
+      assert.match(spelling[0], /^backlog-archive\.md: T-0001: unreadable depends entry "T-007"/);
+    });
+  });
+
   it('reports multiple independent problems at once', () => {
     const briefDir = makeTmpBriefDir([]);
     const text = [

@@ -25,5 +25,6 @@ Thumbs.db
 # User task data - the tool tracks YOUR tasks; they are not part of the tool
 doc/backlog.md
 doc/backlog-archive.md
+doc/items.md
 doc/brief/*
 !doc/brief/.gitkeep

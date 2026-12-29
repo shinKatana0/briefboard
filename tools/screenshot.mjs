@@ -5,7 +5,7 @@
  *
  *   node tools/screenshot.mjs [--lang en|ru|ja] [--width 1400] [--height 900]
  *                             [--out FILE] [--browser PATH]
- *                             [--eval JS | --click SELECTOR]
+ *                             [--eval JS | --click SELECTOR] [--allow-crop]
  *
  * Starts a throwaway board on PORT=auto, captures the page with an installed
  * Chrome or Edge, stops the board, and prints the path of the png — a file the
@@ -14,6 +14,10 @@
  * --eval/--click reach what only exists after an interaction — a card's dialog,
  * the label popover, the new-task form (T-0281). Everything about running them
  * safely is in the comment above captureRunnerSource.
+ *
+ * The size it reports is the viewport the page measured for itself, never the
+ * one that was asked for: a browser window has a minimum width, and below it
+ * the page is laid out wider than the picture (T-0529). See viewportVerdict.
  *
  * It is the one part of briefboard that needs something installed. That
  * something is a browser, not an npm package: the zero-dependency promise is
@@ -26,6 +30,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 
@@ -59,6 +64,9 @@ const USAGE = `usage: node tools/screenshot.mjs [options]
   --click SELECTOR  the same for one click: --click "#label-filter-btn"
                     Either fails the run, and keeps no picture, if it throws or
                     leaves the page unchanged.
+  --allow-crop      keep the picture even when the browser refused to make the
+                    window as narrow as --width asked, and the page is therefore
+                    wider than the image. Without it that capture fails.
 `;
 
 // A failure the user can act on: printed as one line, without a stack. A stack
@@ -79,6 +87,7 @@ function parseOptions(argv) {
         browser: { type: 'string' },
         eval: { type: 'string' },
         click: { type: 'string' },
+        'allow-crop': { type: 'boolean' },
         help: { type: 'boolean' },
       },
       allowPositionals: false,
@@ -121,6 +130,7 @@ function parseOptions(argv) {
   return {
     lang,
     snippet,
+    allowCrop: Boolean(values['allow-crop']),
     width: size('width', DEFAULT_WIDTH),
     height: size('height', DEFAULT_HEIGHT),
     browser: values.browser,
@@ -208,11 +218,13 @@ function resolveBrowser(explicit, candidates = browserCandidates()) {
 
 // PORT=auto (T-0139) is what makes this safe to run while boards are already
 // up: the kernel hands out a free port instead of competing for 4571-4590.
-// HOST is forced rather than inherited — a screenshot is no reason to expose a
-// board with no authentication on a public interface.
+// AGENTBOARD_HOST is forced rather than inherited — a screenshot is no reason to
+// expose a board with no authentication on a public interface. It is the only
+// name that decides the bind: a bare HOST has not since T-0395, so forcing that
+// one would guarantee nothing.
 function startBoard(env = process.env) {
   const proc = spawn(process.execPath, [SERVER], {
-    env: { ...env, PORT: 'auto', HOST: '127.0.0.1' },
+    env: { ...env, PORT: 'auto', AGENTBOARD_HOST: '127.0.0.1' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let output = '';
@@ -295,6 +307,23 @@ const SETTLE_IMAGE = Buffer.from(
 // Where the page says the snippet is done. Only requested when there is one, so
 // a plain capture is the same sequence of requests it always was.
 const RUN_PATH = '/__briefboard-ran';
+// Where the page says the board's own Content-Security-Policy refused something
+// (T-0399). A capture is the only place a policy that breaks the board shows at
+// all: a header assertion proves the header, and the picture proves the layout,
+// while a blocked fetch leaves both looking right.
+const CSP_PATH = '/__briefboard-csp';
+// A violation reported by a fetch that connect-src itself refuses would fire a
+// violation of its own, and that is a loop. The cap is what bounds it; a policy
+// broken that badly says so in the first few reports anyway.
+const CSP_REPORT_LIMIT = 20;
+// Where the page says how large its viewport actually turned out to be
+// (T-0529). --window-size names an OUTER window and a window has a minimum
+// width: asked for 390 CSS px this machine draws 504 and writes a 390px picture
+// of it, which is a crop in which every line of text runs off the right-hand
+// edge exactly the way a horizontal-overflow defect does. Two sessions read one
+// that way before anybody measured the page. So the page is asked, and its
+// answer — not the request — is what a capture reports.
+const VIEWPORT_PATH = '/__briefboard-viewport';
 // The board draws from a fetch, so its first paint is a burst of DOM mutations
 // after DOMContentLoaded; this much quiet after one means it has finished.
 const DRAW_QUIET_MS = 250;
@@ -322,7 +351,8 @@ const EFFECT_MS = 1500;
 //
 // The snippet runs through indirect eval, in the page's global scope, which is
 // where the board's own `openTask` and `render` live (one classic script, no
-// module). The board sends no CSP, so nothing blocks it.
+// module). The board's own policy has no 'unsafe-eval' and never should, so a
+// snippet run is the one capture whose proxy adds it — see capturePolicy.
 function captureRunnerSource(snippet, { drawMs = DRAW_MS, quietMs = DRAW_QUIET_MS, effectMs = EFFECT_MS } = {}) {
   return `(function(){
   var src=${JSON.stringify(snippet)},seen=0,last=0,told=0;
@@ -367,18 +397,122 @@ function clickSnippet(selector) {
   );
 }
 
-function injectCapturePreamble(html, lang, snippet = null) {
-  const set =
-    `<script>try{localStorage.setItem('lang',${JSON.stringify(lang)})}catch(e){}</script>`;
-  const head = html.indexOf('<head>');
-  if (head === -1) throw new CliError('the board served a page with no <head> to set the language in');
-  const withLang = html.slice(0, head + '<head>'.length) + set + html.slice(head + '<head>'.length);
+// The one script every capture injects: it sets the language before the page can
+// read it, from T-0399 it also listens for the policy refusing something, and
+// from T-0529 it measures the viewport it was actually given. The listener is in
+// this script rather than one of its own because it has to be the first thing in
+// <head> — a violation before it is registered is a violation nobody hears — and
+// because a plain capture must stay one injected script.
+//
+// The size is sent at DOMContentLoaded rather than at load, because load is the
+// event Chrome's --screenshot fires on and this has to be known before it: the
+// settle image holds load open for at least SETTLE_MS after DOMContentLoaded, so
+// the report has the whole of that to arrive in. Same-origin, so the board's own
+// `connect-src 'self'` already covers it.
+function preambleSource(lang) {
+  return (
+    `try{localStorage.setItem('lang',${JSON.stringify(lang)})}catch(e){}` +
+    `var __bbCsp=0;` +
+    `document.addEventListener('securitypolicyviolation',function(e){` +
+    `if(__bbCsp++>=${CSP_REPORT_LIMIT})return;` +
+    `try{fetch(${JSON.stringify(CSP_PATH)}+'?d='+encodeURIComponent(e.effectiveDirective||e.violatedDirective||'?')` +
+    `+'&b='+encodeURIComponent(String(e.blockedURI||'inline').slice(0,200))` +
+    `+'&l='+encodeURIComponent(String(e.lineNumber||0)))}catch(x){}});` +
+    `function __bbSize(){try{fetch(${JSON.stringify(VIEWPORT_PATH)}+'?w='+window.innerWidth` +
+    `+'&h='+window.innerHeight+'&r='+(window.devicePixelRatio||1))}catch(e){}}` +
+    `if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',__bbSize);else __bbSize()`
+  );
+}
+
+// Every inline script this file puts into the page, as the browser will see it —
+// the same strings the tags below are built from, so the hashes capturePolicy
+// takes of them cannot drift from what is actually served.
+function injectedScriptSources(lang, snippet = null) {
+  const sources = [preambleSource(lang)];
   // `</script>` inside a snippet would end this script tag and spill the rest
   // into the document as text; the parser looks for that byte sequence and does
   // not care that it is inside a JS string.
-  const runner = snippet
-    ? `<script>${captureRunnerSource(snippet).replace(/<\/script/gi, '<\\/script')}</script>`
-    : '';
+  if (snippet) sources.push(captureRunnerSource(snippet).replace(/<\/script/gi, '<\\/script'));
+  return sources;
+}
+
+/**
+ * The board's policy, widened by exactly what this capture injects (T-0399).
+ *
+ * The alternative was to strip the header the way content-length and etag are
+ * stripped, and it is the wrong one: a capture under no policy is a capture that
+ * cannot show a policy breaking the board, which is the one thing it is run for.
+ * So the header stays and is extended, minimally and enumerably:
+ *
+ *   script-src   the hashes of the scripts above — the language/violation
+ *                preamble always, the snippet runner when there is one.
+ *   script-src   'unsafe-eval', ONLY for a snippet run, because the runner
+ *                reaches the page's globals through indirect eval. A capture
+ *                with no --eval/--click therefore runs under the board's policy
+ *                with two hashes added and nothing loosened.
+ *   img-src      'self', for the settle image this proxy serves. The board's own
+ *                policy has no 'self' there: its only image is a data: favicon.
+ *
+ * Nothing else is touched, and a board that sends no policy still gets none.
+ */
+function capturePolicy(policy, { scripts = [], allowEval = false } = {}) {
+  if (!policy) return policy;
+  const directives = policy
+    .split(';')
+    .map((part) => part.trim())
+    .filter(Boolean)
+    .map((part) => {
+      const tokens = part.split(/\s+/);
+      return { name: tokens[0].toLowerCase(), tokens: tokens.slice(1) };
+    });
+  // A hash beside 'unsafe-inline' does not add to it, it REPLACES it: the
+  // presence of a hash or a nonce makes the keyword inert. So a board whose
+  // script-src is 'unsafe-inline' would have its own scripts blocked by this
+  // proxy adding hashes to it — measured 2026-08-26 against a briefboard patched
+  // to serve exactly that, which came back with lines 15 and 719 refused. A
+  // policy that already permits inline needs nothing added for our scripts.
+  const permitsInline = (directive) =>
+    directive.tokens.some((t) => t.toLowerCase() === "'unsafe-inline'") &&
+    !directive.tokens.some((t) => /^'(sha(256|384|512)-|nonce-)/i.test(t));
+  const widen = (name, added) => {
+    let directive = directives.find((d) => d.name === name);
+    if (!directive) {
+      // Absent means default-src governs this type, so widening it means
+      // spelling that fallback out first — otherwise the added source would be
+      // the only one and the widening would be a tightening.
+      const fallback = directives.find((d) => d.name === 'default-src');
+      if (!fallback) return;
+      directive = { name, tokens: [...fallback.tokens] };
+      directives.push(directive);
+    }
+    // The hashes go only where they would widen. 'unsafe-eval' still does, and
+    // is unaffected by the presence or absence of a hash.
+    const wanted = permitsInline(directive) ? added.filter((t) => !t.startsWith("'sha256-")) : added;
+    // 'none' is only meaningful alone; beside a real source it is a parse error
+    // in some browsers and ignored in the rest.
+    directive.tokens = directive.tokens.filter((t) => t.toLowerCase() !== "'none'");
+    for (const token of wanted) if (!directive.tokens.includes(token)) directive.tokens.push(token);
+  };
+  // Newlines collapsed first, for the reason measured in server/csp.js: the
+  // browser hashes an inline block as the HTML parser hands it over, and that is
+  // after CRLF has become LF. The scripts injected here are LF already, so this
+  // changes nothing today and keeps the two hashers one rule rather than two.
+  const scriptSources = scripts.map(
+    (source) =>
+      `'sha256-${createHash('sha256').update(source.replace(/\r\n?/g, '\n'), 'utf8').digest('base64')}'`
+  );
+  widen('script-src', allowEval ? [...scriptSources, "'unsafe-eval'"] : scriptSources);
+  widen('img-src', ["'self'"]);
+  return directives.map((d) => [d.name, ...d.tokens].join(' ')).join('; ');
+}
+
+function injectCapturePreamble(html, lang, snippet = null) {
+  const [preamble, runnerSource] = injectedScriptSources(lang, snippet);
+  const set = `<script>${preamble}</script>`;
+  const head = html.indexOf('<head>');
+  if (head === -1) throw new CliError('the board served a page with no <head> to set the language in');
+  const withLang = html.slice(0, head + '<head>'.length) + set + html.slice(head + '<head>'.length);
+  const runner = runnerSource ? `<script>${runnerSource}</script>` : '';
   const settle = `<img src="${SETTLE_PATH}" alt="" style="position:fixed;width:1px;height:1px;opacity:0">`;
   const bodyEnd = withLang.lastIndexOf('</body>');
   if (bodyEnd === -1) return withLang + runner + settle;
@@ -423,6 +557,8 @@ function startCaptureProxy(boardOrigin, lang, snippet = null) {
   let outcome = snippet ? null : { ok: true };
   const waiting = [];
   let giveUp = null;
+  const violations = [];
+  let viewport = null;
 
   const sendSettle = (res, delayMs) => {
     setTimeout(() => {
@@ -451,6 +587,32 @@ function startCaptureProxy(boardOrigin, lang, snippet = null) {
         () => finish({ ok: false, error: `the page never reported that the snippet had run (${RUN_REPORT_MS}ms)` }),
         RUN_REPORT_MS
       ).unref();
+      return;
+    }
+    if (req.url.startsWith(`${VIEWPORT_PATH}?`)) {
+      const query = new URLSearchParams(req.url.slice(VIEWPORT_PATH.length + 1));
+      const positive = (name) => {
+        const n = Number(query.get(name));
+        return Number.isFinite(n) && n > 0 ? n : null;
+      };
+      const width = positive('w');
+      const height = positive('h');
+      // The first report is the one kept. A second could only come from a
+      // reload, and that is a different page from the one being photographed.
+      if (width && height && !viewport) viewport = { width, height, ratio: positive('r') || 1 };
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (req.url.startsWith(`${CSP_PATH}?`)) {
+      const query = new URLSearchParams(req.url.slice(CSP_PATH.length + 1));
+      violations.push({
+        directive: query.get('d') || '?',
+        blocked: query.get('b') || 'inline',
+        line: Number(query.get('l')) || 0,
+      });
+      res.writeHead(204);
+      res.end();
       return;
     }
     if (req.url === RUN_PATH || req.url.startsWith(`${RUN_PATH}?`)) {
@@ -485,6 +647,14 @@ function startCaptureProxy(boardOrigin, lang, snippet = null) {
             snippet ? snippet.source : null
           );
           const headers = { ...from.headers };
+          // Kept and widened rather than dropped: the whole point of looking at
+          // the board through a browser is to see the policy working (T-0399).
+          if (headers['content-security-policy']) {
+            headers['content-security-policy'] = capturePolicy(headers['content-security-policy'], {
+              scripts: injectedScriptSources(lang, snippet ? snippet.source : null),
+              allowEval: Boolean(snippet),
+            });
+          }
           // The body is no longer the one these describe, and it is re-framed
           // here as one buffer — a `transfer-encoding: chunked` left in place
           // beside the content-length below is a response no HTTP client
@@ -519,6 +689,16 @@ function startCaptureProxy(boardOrigin, lang, snippet = null) {
         // null while the page has not spoken — which after a capture means it
         // never did, and is a failure of its own.
         snippetResult: () => outcome,
+        // Every Content-Security-Policy refusal the page reported, in the order
+        // the browser fired them. Best-effort by construction: it hears nothing
+        // after the browser is gone, and nothing at all from a browser too old
+        // for the securitypolicyviolation event.
+        violations: () => violations.slice(),
+        // The viewport the page measured for itself, or null if it never said —
+        // which is what a stubbed capture that fetches the HTML without running
+        // any of it leaves behind, and is reported as "not measured" rather
+        // than filled in from the request (T-0529).
+        viewport: () => (viewport ? { ...viewport } : null),
         // /api/events is an open stream that never ends on its own, so the
         // close has to take the sockets with it.
         close: () =>
@@ -697,11 +877,119 @@ async function capture({ browser, url, out, width, height }) {
   }
 }
 
+// A png says how big it is in its own first 24 bytes: an 8-byte signature, then
+// the length and type of the first chunk, which the format requires to be IHDR,
+// then the width and height as big-endian 32-bit integers. Read rather than
+// assumed from --width, because "the number that was asked for is not the
+// number that came out" is the whole of T-0529, and a check built on the
+// request would inherit exactly the defect it is meant to catch.
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const PNG_HEADER_BYTES = 24;
+
+function pngSize(file) {
+  let head;
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      head = Buffer.alloc(PNG_HEADER_BYTES);
+      if (fs.readSync(fd, head, 0, PNG_HEADER_BYTES, 0) < PNG_HEADER_BYTES) return null;
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+  if (!head.subarray(0, 8).equals(PNG_SIGNATURE)) return null;
+  if (head.subarray(12, 16).toString('latin1') !== 'IHDR') return null;
+  return { width: head.readUInt32BE(16), height: head.readUInt32BE(20) };
+}
+
+/**
+ * Whether part of the board is outside the picture (T-0529).
+ *
+ * `requested` is what --width/--height asked for, `page` is what the page
+ * measured for itself, `image` is the png's own IHDR. The rule is one strict
+ * inequality between two MEASURED pixel counts:
+ *
+ *   the page came out wider than the picture  ->  the right of it was cut off
+ *
+ * and there is deliberately no tolerance on either side of it. That is worth
+ * being explicit about, because a capture loses ~18px to the window frame at
+ * EVERY width — 1440 asked for, 1422 laid out, measured at every width from 522
+ * up on Windows 11 — and a rule with a tolerance would have to say how much of
+ * that is "close enough". This one does not have to, because the frame's
+ * shortfall has the OPPOSITE SIGN: it makes the page narrower than the picture,
+ * so nothing of the board is missing and the inequality cannot be crossed by it
+ * at any width. The only thing that crosses it is a window the browser refused
+ * to make as narrow as asked, which is precisely the case that manufactures a
+ * false overflow defect. A tolerance here would be a constant bounding the
+ * window frame while claiming to bound the crop — one population justified by
+ * another, which is the mistake this card exists to stop.
+ *
+ * Width only, and height deliberately not: a board is normally taller than its
+ * viewport and scrolls, so a page taller than the picture is the ordinary case
+ * and carries no signal at all. Sideways it is the reverse — the board is built
+ * to fit the width it is given, so a page wider than the picture means the
+ * width was not the one that was asked for.
+ */
+function viewportVerdict({ requested, page, image }) {
+  if (!page) return { crop: null };
+  // The png counts device pixels and the page counts CSS pixels. They are the
+  // same thing at ratio 1, which is every capture this tool takes because it
+  // passes no scale-factor flag; dividing says so instead of relying on it.
+  const imageWidth = image ? Math.round(image.width / page.ratio) : requested.width;
+  if (page.width <= imageWidth) return { crop: null };
+  return {
+    crop: {
+      requested: requested.width,
+      page: page.width,
+      image: imageWidth,
+      hidden: page.width - imageWidth,
+    },
+  };
+}
+
+// The success line. It names the viewport the page reported and, when that is
+// not what was asked for, both — so a reader of the log knows which of the two
+// numbers the picture is of.
+function capturedLine(lang, requested, page) {
+  if (!page) {
+    return (
+      `briefboard: captured the board at ${requested.width}x${requested.height} as requested, lang=${lang}` +
+      ' — the page did not report the viewport it got'
+    );
+  }
+  const asked =
+    page.width === requested.width && page.height === requested.height
+      ? ''
+      : ` (asked for ${requested.width}x${requested.height})`;
+  return `briefboard: captured the board at ${page.width}x${page.height}, lang=${lang}${asked}`;
+}
+
+// The half that misled two sessions is the second paragraph, and it is why this
+// message is long: a person looking at the picture has to be told that its
+// right-hand edge is a cut and not a defect, before they draw the obvious
+// conclusion from it.
+function cropMessage(crop, { kept }) {
+  return [
+    `--width ${crop.requested} was not honoured: the browser would not open a window that narrow, so the`,
+    `board was laid out at ${crop.page} CSS px while the picture is ${crop.image} px wide. The rightmost`,
+    `${crop.hidden} px of the board are outside it.`,
+    'Read that before you read the image: text running off its right-hand edge is where the',
+    'picture was cut, not a horizontal-overflow defect in the board.',
+    kept
+      ? 'The picture was kept because --allow-crop was given.'
+      : `No picture was kept. Ask for --width ${crop.page} or wider, or pass --allow-crop to take the` +
+        ' crop knowing what it is.',
+  ].join('\n');
+}
+
 async function run({
   argv = process.argv.slice(2),
   env = process.env,
   capture: takeShot = capture,
   log = console.log,
+  warn = console.error,
 } = {}) {
   const opts = parseOptions(argv);
   if (opts.help) {
@@ -718,6 +1006,8 @@ async function run({
     const port = await board.port;
     const proxy = await startCaptureProxy(`http://127.0.0.1:${port}/`, opts.lang, opts.snippet);
     let ran;
+    let refused;
+    let page;
     try {
       await takeShot({
         browser,
@@ -728,6 +1018,8 @@ async function run({
       });
     } finally {
       ran = proxy.snippetResult();
+      refused = proxy.violations();
+      page = proxy.viewport();
       await proxy.close();
     }
     // The picture is removed rather than kept with a warning: what it shows is
@@ -738,11 +1030,42 @@ async function run({
       const why = (ran && ran.error) || 'the page never reported that the snippet had run';
       throw new CliError(`${opts.snippet.flag} did not take effect, so no picture was kept: ${why}`);
     }
-    result = { file: opts.out, port, lang: opts.lang, width: opts.width, height: opts.height };
+    const requested = { width: opts.width, height: opts.height };
+    const { crop } = viewportVerdict({ requested, page, image: pngSize(opts.out) });
+    // The rule --eval already has, applied to the other way a capture can be of
+    // something other than what was asked for: the picture is removed, because
+    // a file like that is read later as evidence of the width in its name and
+    // the log that would have explained it is long gone. --allow-crop is how to
+    // ask for it anyway, and is the whole reason the failure is not a dead end.
+    if (crop && !opts.allowCrop) {
+      fs.rmSync(opts.out, { force: true });
+      throw new CliError(cropMessage(crop, { kept: false }));
+    }
+    result = {
+      file: opts.out,
+      port,
+      lang: opts.lang,
+      requested,
+      viewport: page,
+      crop,
+      violations: refused,
+    };
   } finally {
     await stopBoard(board.proc);
   }
-  log(`briefboard: captured the board at ${opts.width}x${opts.height}, lang=${opts.lang}`);
+  log(capturedLine(opts.lang, result.requested, result.viewport));
+  // Loud, on stderr, and only reachable with --allow-crop: without it the run
+  // has already failed above with this same text.
+  if (result.crop) warn(`briefboard: ${cropMessage(result.crop, { kept: true })}`);
+  // Printed either way, and never silently: "no violation" is a result a caller
+  // needs stated, and a picture of a board whose fetches were refused looks
+  // exactly like a picture of an empty one (T-0399).
+  if (result.violations.length === 0) {
+    log('briefboard: the page reported no Content-Security-Policy violation');
+  } else {
+    log(`briefboard: the page reported ${result.violations.length} Content-Security-Policy violation(s):`);
+    for (const v of result.violations) log(`  ${v.directive} refused ${v.blocked}${v.line ? ` (line ${v.line})` : ''}`);
+  }
   log(result.file);
   return result;
 }
@@ -766,12 +1089,20 @@ if (invoked) {
 export {
   CliError,
   LANGS,
+  capturedLine,
+  cropMessage,
+  pngSize,
+  viewportVerdict,
+  VIEWPORT_PATH,
   browserCandidates,
+  capturePolicy,
   captureRunnerSource,
   clickSnippet,
   findBrowser,
   noBrowserMessage,
   injectCapturePreamble,
+  injectedScriptSources,
+  CSP_PATH,
   RUN_PATH,
   SETTLE_PATH,
   proxyTargetFor,

@@ -84,6 +84,21 @@ describe('task.mjs show leaves worker reports out (T-0161)', () => {
     return JSON.parse(res.stdout);
   }
 
+  // `show` prints the stored task plus what it DERIVES from it — `omitted`
+  // (T-0161), and since T-0343/T-0344 the round and the cost. The comparisons
+  // below are about what is stored, so the derived fields come off first; each
+  // has tests of its own that this must not quietly stand in for.
+  //
+  // This fixture carries a `### Review verdict` on a task still in `backlog`,
+  // which is why `round` shows up here at all: it is an artificial description
+  // built to exercise the stripping, not a lifecycle a real task goes through.
+  const DERIVED = ['omitted', 'round', 'cost'];
+  function storedPart(doc) {
+    const rest = { ...doc };
+    for (const field of DERIVED) delete rest[field];
+    return rest;
+  }
+
   it('omits both spellings of the report and keeps everything else', () => {
     const root = makeTmpRoot();
     const id = taskWithReports(root);
@@ -94,9 +109,8 @@ describe('task.mjs show leaves worker reports out (T-0161)', () => {
     assert.doesNotMatch(lean.description, /Worker report|the English report body/);
     assert.doesNotMatch(lean.description, /Отчёт воркера|Тело устаревшего отчёта/);
     // Fields other than the description are untouched by the omission.
-    const rest = { ...lean };
+    const rest = storedPart(lean);
     delete rest.description;
-    delete rest.omitted;
     const storedRest = { ...readTasks(root)[0] };
     delete storedRest.description;
     assert.deepStrictEqual(rest, storedRest);
@@ -119,14 +133,14 @@ describe('task.mjs show leaves worker reports out (T-0161)', () => {
     const id = taskWithReports(root);
     const full = shown(root, [id, '--full']);
 
-    assert.deepStrictEqual(full, readTasks(root)[0]);
+    assert.deepStrictEqual(storedPart(full), readTasks(root)[0]);
     assert.ok(!('omitted' in full), '--full omits nothing, so it announces nothing');
   });
 
   it('reads the flag before the id as well', () => {
     const root = makeTmpRoot();
     const id = taskWithReports(root);
-    assert.deepStrictEqual(shown(root, ['--full', id]), readTasks(root)[0]);
+    assert.deepStrictEqual(storedPart(shown(root, ['--full', id])), readTasks(root)[0]);
   });
 
   it('a task without reports is printed whole, with no omission field', () => {
@@ -442,6 +456,379 @@ describe('task.mjs sessions', () => {
 
   it('is listed among the commands', () => {
     assert.match(runCli(makeTmpRoot(), ['help']).stdout, /\bsessions\b/);
+  });
+
+  // ---------- how long each run took (T-0344) ----------
+  //
+  // `startedAt` and `endedAt` were both being recorded and the difference was
+  // computed nowhere the CLI could see. PER SESSION here, because this view
+  // already lists runs one per line; the card totals them instead.
+  describe('duration (T-0344)', () => {
+    // Both ends fixed, so the number is arithmetic and not a clock reading.
+    const ended = (over) =>
+      session({
+        startedAt: '2026-01-01T00:00:00.000Z',
+        endedAt: '2026-01-01T01:20:00.000Z',
+        status: 'ended',
+        exitCode: 0,
+        ...(over || {}),
+      });
+
+    it('a finished run prints how long it took', () => {
+      const root = makeTmpRoot();
+      writeRegistry(root, [ended()]);
+      const res = runCli(root, ['sessions']);
+      assert.strictEqual(res.status, 0);
+      assert.match(res.stdout, /\b1h 20m\b/, res.stdout);
+    });
+
+    it('the units follow the size of the run, down to seconds', () => {
+      const root = makeTmpRoot();
+      writeRegistry(root, [
+        ended({ id: 'T-0011', endedAt: '2026-01-01T00:02:05.000Z' }),
+        ended({ id: 'T-0012', endedAt: '2026-01-01T00:00:07.000Z' }),
+      ]);
+      const out = runCli(root, ['sessions']).stdout;
+      assert.match(out, /^T-0011\s.*\b2m 5s\b/m, out);
+      assert.match(out, /^T-0012\s.*\b7s\b/m, out);
+    });
+
+    // A run still going is measured up to now, and says so rather than passing
+    // a partial figure off as final. `+` and not a warning: this is a
+    // measurement, and no duration here is too long.
+    it('a running session is marked as still counting', () => {
+      const root = makeTmpRoot();
+      writeRegistry(root, [session({ board: liveStranger(), endedAt: null })]);
+      const [line] = runCli(root, ['sessions']).stdout.trim().split(/\r?\n/);
+      assert.match(line, /\d[hms]\+/, `a running session must mark its total as partial: ${line}`);
+    });
+
+    it('a finished run is NOT marked, which is what makes the mark mean anything', () => {
+      const root = makeTmpRoot();
+      writeRegistry(root, [ended()]);
+      const [line] = runCli(root, ['sessions']).stdout.trim().split(/\r?\n/);
+      assert.doesNotMatch(line, /\d[hms]\+/, line);
+    });
+
+    // The log path is what a human is sent to, and it stayed last: a column
+    // inserted after it would push it out of the place every reader (and the
+    // test above) looks for it.
+    it('the log path is still the end of the line', () => {
+      const root = makeTmpRoot();
+      const logPath = path.join(root, '.briefboard', 'sessions', 'T-0011.log');
+      writeRegistry(root, [ended({ logPath })]);
+      const [line] = runCli(root, ['sessions']).stdout.trim().split(/\r?\n/);
+      assert.ok(line.endsWith(logPath), line);
+    });
+  });
+
+  // ---------- a listing is not a terminal command (T-0432) ----------
+  //
+  // Every field of a row but the id comes out of the registry unchecked:
+  // loadRegistryFile() tests TASK_ID_RE on the id and typeof on logPath, and
+  // that is on purpose (T-0388, T-0415) -- a record dropped for a field the
+  // board dislikes is a session invisible to the check made before every
+  // dispatch. So the row is where that text stops being trusted, and these say
+  // what the checking costs an ORDINARY record: nothing.
+  describe('a registry field on its way to a terminal (T-0432)', () => {
+    // Everything a terminal acts on rather than shows, minus the newline that
+    // ends the row itself.
+    const ACTIVE = /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/;
+    const registryFile = (root) => path.join(root, '.briefboard', 'sessions', REGISTRY_FILE);
+
+    // A record whose status is not 'running' reaches the printer as written:
+    // reconcileSession() rewrites only a running one whose board is gone, so
+    // this is the fixture in which a planted status survives to be printed.
+    const planted = (over) =>
+      session({
+        status: 'ended',
+        exitCode: 0,
+        endedAt: '2026-01-01T00:00:07.000Z',
+        ...(over || {}),
+      });
+
+    function row(root) {
+      const res = runCli(root, ['sessions']);
+      assert.strictEqual(res.status, 0, res.stderr);
+      return res.stdout.replace(/\n+$/, '');
+    }
+
+    it('prints a planted escape sequence as visible text, on one row', () => {
+      const root = makeTmpRoot();
+      // The bytes themselves, in the fields a hostile record would use: ESC
+      // opens a sequence, CR redraws the row already printed, and U+009B is a
+      // CSI introducer with no ESC in front of it. Together they are a row that
+      // erases itself and paints a session that is not running.
+      const logPath = 'C:\\logs\\T-0011.log\u001b[2K\rT-0042  running     worker';
+      writeRegistry(root, [planted({ logPath, status: 'ended\u009b31m', kind: 'wk\u0007' })]);
+      // The fixture must really carry those bytes, or every assertion below
+      // holds for a record no attacker could write (T-0182).
+      const stored = JSON.parse(fs.readFileSync(registryFile(root), 'utf8')).sessions[0];
+      assert.strictEqual(stored.logPath.charCodeAt('C:\\logs\\T-0011.log'.length), 0x1b);
+      assert.strictEqual(stored.status.charCodeAt(5), 0x9b);
+      assert.strictEqual(stored.kind.charCodeAt(2), 0x07);
+
+      const printed = row(root);
+      assert.strictEqual(
+        printed.split('\n').length,
+        1,
+        'one record is one row: ' + JSON.stringify(printed)
+      );
+      assert.ok(
+        !ACTIVE.test(printed),
+        'nothing a terminal acts on may reach it: ' + JSON.stringify(printed)
+      );
+      // Replaced by its own code, not deleted: a reader can tell a hostile
+      // record from a short one, and can see which byte was there.
+      assert.ok(
+        printed.includes('C:\\logs\\T-0011.log\\x1b[2K\\x0dT-0042'),
+        JSON.stringify(printed)
+      );
+      assert.ok(printed.includes('ended\\x9b31m'), JSON.stringify(printed));
+      assert.ok(printed.includes('wk\\x07'), JSON.stringify(printed));
+    });
+
+    it('leaves an ordinary path, a non-ASCII name and spaces exactly as they are', () => {
+      const root = makeTmpRoot();
+      // The three shapes the easy version of this fix eats: a Windows path with
+      // its backslashes and drive letter, a directory name that is not ASCII,
+      // and a project name with a space in it.
+      const logPath = 'C:\\Users\\Пётр\\My Projects\\日本語\\T-0011.log';
+      writeRegistry(root, [planted({ logPath, kind: 'wörker' })]);
+      const printed = row(root);
+      assert.ok(printed.endsWith(logPath), 'byte for byte: ' + JSON.stringify(printed));
+      assert.ok(printed.includes('wörker'), JSON.stringify(printed));
+      assert.ok(
+        !printed.includes('\\x'),
+        'nothing ordinary is escaped: ' + JSON.stringify(printed)
+      );
+    });
+
+    // The rule the four cards before this one cost: the record is read, never
+    // repaired. What changes is what reaches a terminal, and nothing else -- a
+    // registry the CLI rewrote on the way past is a session's own bookkeeping
+    // edited by a reader.
+    it('changes nothing in the registry file', () => {
+      const root = makeTmpRoot();
+      writeRegistry(root, [
+        planted({ status: 'ended\u001b[31m', logPath: 'C:\\logs\\a.log\u001b[2K' }),
+      ]);
+      const before = fs.readFileSync(registryFile(root));
+      row(root);
+      assert.deepStrictEqual(
+        fs.readFileSync(registryFile(root)),
+        before,
+        'the listing must not write to the registry it reads'
+      );
+    });
+  });
+});
+
+// ---------- the round, on every surface that reports a task (T-0343) ----------
+//
+// `round` was derived when /rework dispatched and stored nowhere, visible only in
+// that one answer at the one moment the caller already knew they were reworking.
+// These check the three places it now reaches, and — the half that is easy to
+// forget — that a card which never went back looks exactly as it did before.
+describe('the rework round reaches show, list --json and the board (T-0343)', () => {
+  function verdict(root, id, text = 'Sent back.') {
+    const res = runCli(root, ['note', id, '--section', 'Review verdict', '--text', text]);
+    assert.strictEqual(res.status, 0, `note failed: ${res.stderr}`);
+  }
+
+  // A task walked to `in_progress` the way the lifecycle allows — backlog, open,
+  // briefed, ready, taken. Round is a fact about work under way, so the fixture
+  // has to be a task that is actually under way rather than one parked in
+  // `backlog` with a verdict nobody could have written.
+  function takenTask(root, title) {
+    const id = add(root, ['--title', title]);
+    assert.strictEqual(runCli(root, ['status', id, 'open']).status, 0);
+    addBrief(root, id, 'slug');
+    assert.strictEqual(runCli(root, ['status', id, 'ready']).status, 0);
+    assert.strictEqual(runCli(root, ['status', id, 'in_progress']).status, 0);
+    return id;
+  }
+
+  const show = (root, id) => JSON.parse(runCli(root, ['show', id]).stdout);
+  const listed = (root, id) =>
+    JSON.parse(runCli(root, ['list', '--json']).stdout).tasks.find((t) => t.id === id);
+
+  it('a task that never went back carries no round at all, in either view', () => {
+    const root = makeTmpRoot();
+    const id = add(root, ['--title', 'Straight through']);
+    // Absent rather than 1: round 1 is most of a backlog, and a number on every
+    // task to say "nothing happened" is what this deliberately does not do.
+    assert.strictEqual(show(root, id).round, undefined);
+    assert.strictEqual(listed(root, id).round, undefined);
+  });
+
+  it('a task sent back carries the round it is on', () => {
+    const root = makeTmpRoot();
+    const id = takenTask(root, 'Sent back once');
+    verdict(root, id);
+    assert.strictEqual(show(root, id).round, 2);
+    assert.strictEqual(listed(root, id).round, 2);
+    verdict(root, id, 'And again.');
+    assert.strictEqual(show(root, id).round, 3);
+  });
+
+  // --full prints the description as stored and the lean form leaves worker
+  // reports out. Neither may move the number: a `show` that reported a different
+  // round depending on a display flag would be worse than one reporting none.
+  it('--full does not change the round', () => {
+    const root = makeTmpRoot();
+    const id = takenTask(root, 'Reported and reworked');
+    assert.strictEqual(
+      runCli(root, ['note', id, '--section', 'Worker report', '--text', 'Branch: x']).status,
+      0
+    );
+    verdict(root, id);
+    const lean = show(root, id);
+    const full = JSON.parse(runCli(root, ['show', id, '--full']).stdout);
+    assert.strictEqual(lean.round, 2);
+    assert.strictEqual(full.round, lean.round);
+    // The fixture must actually be one where the two descriptions differ, or
+    // this compares a task to itself and asserts nothing (T-0182).
+    assert.ok(lean.omitted, 'the fixture must have a worker report for --full to restore');
+    assert.notStrictEqual(full.description, lean.description);
+  });
+
+  // The same rule on all three surfaces, checked against a running board: a
+  // second spelling of one notion is how the board and the CLI come to disagree.
+  it('the board reports the same round under the same name', async () => {
+    const root = makeTmpRoot();
+    const id = takenTask(root, 'Compared across surfaces');
+    verdict(root, id);
+    const board = await startBoard(root);
+    try {
+      const body = await readJson(await fetch(`${board.baseUrl}/api/board`));
+      const fromBoard = body.tasks.find((t) => t.id === id);
+      assert.ok(fromBoard, answerOf(body));
+      assert.strictEqual(fromBoard.round, 2, answerOf(body));
+      assert.strictEqual(fromBoard.round, show(root, id).round);
+    } finally {
+      await board.stop();
+    }
+  });
+
+  it('the board omits it on a task that never went back', async () => {
+    const root = makeTmpRoot();
+    const id = add(root, ['--title', 'Straight through']);
+    const board = await startBoard(root);
+    try {
+      const body = await readJson(await fetch(`${board.baseUrl}/api/board`));
+      const fromBoard = body.tasks.find((t) => t.id === id);
+      assert.ok(fromBoard, answerOf(body));
+      assert.ok(!('round' in fromBoard), `a card that never went back gained a round: ${answerOf(body)}`);
+    } finally {
+      await board.stop();
+    }
+  });
+});
+
+// ---------- what a task cost, on the task itself (T-0344) ----------
+//
+// The same durations, totalled per task rather than listed per run. Totalled is
+// the decision this card settled: a card on its third round whose figure covers
+// only the third round hides exactly the cards worth noticing.
+describe('task.mjs show and list --json carry what the task cost (T-0344)', () => {
+  // Every run below is `ended`, so none of them needs a live board pid to stay
+  // out of reconcileSession()'s hands — which is also what makes the numbers
+  // arithmetic rather than clock readings.
+  function writeRegistry(root, sessions, history) {
+    const dir = path.join(root, '.briefboard', 'sessions');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, REGISTRY_FILE),
+      JSON.stringify({ version: REGISTRY_VERSION, sessions, history: history || [] })
+    );
+  }
+
+  function run(id, startedAt, endedAt, over) {
+    return {
+      id,
+      kind: 'worker',
+      pid: 4242,
+      startedAt,
+      endedAt,
+      logPath: path.join('nowhere', `${id}.log`),
+      status: 'ended',
+      exitCode: 0,
+      signal: null,
+      ...(over || {}),
+    };
+  }
+
+  const show = (root, id) => JSON.parse(runCli(root, ['show', id]).stdout);
+
+  it('a task no session ever ran on carries no cost at all', () => {
+    const root = makeTmpRoot();
+    const id = add(root, ['--title', 'Never started']);
+    // Absent, not zero: zero would claim the task was free, and "nobody has run
+    // an agent on this" is a different statement.
+    assert.strictEqual(show(root, id).cost, undefined);
+  });
+
+  it('a task with one run carries its duration', () => {
+    const root = makeTmpRoot();
+    const id = add(root, ['--title', 'One run']);
+    writeRegistry(root, [run(id, '2026-01-01T00:00:00.000Z', '2026-01-01T00:30:00.000Z')]);
+    const cost = show(root, id).cost;
+    assert.strictEqual(cost.sessions, 1);
+    assert.strictEqual(cost.spentMs, 30 * 60 * 1000);
+    assert.strictEqual(cost.spent, '30m 0s');
+  });
+
+  // The decision, asserted rather than described: THREE runs and the figure is
+  // their sum, not the last one. If somebody changes it to report the latest
+  // session, this is what goes red.
+  it('several runs are TOTALLED, never reported as the last one', () => {
+    const root = makeTmpRoot();
+    const id = add(root, ['--title', 'Three rounds']);
+    writeRegistry(
+      root,
+      [run(id, '2026-01-03T00:00:00.000Z', '2026-01-03T00:10:00.000Z')],
+      [
+        run(id, '2026-01-01T00:00:00.000Z', '2026-01-01T01:00:00.000Z'),
+        run(id, '2026-01-02T00:00:00.000Z', '2026-01-02T00:30:00.000Z'),
+      ]
+    );
+    const cost = show(root, id).cost;
+    assert.strictEqual(cost.sessions, 3);
+    assert.strictEqual(cost.spentMs, 100 * 60 * 1000, 'the three runs are 60 + 30 + 10 minutes');
+    assert.strictEqual(cost.spent, '1h 40m');
+    assert.notStrictEqual(cost.spentMs, 10 * 60 * 1000, 'this is the LAST run, not the total');
+  });
+
+  // A run that has just ended is in both collections and is one session.
+  // Counting it twice would double exactly the runs somebody is looking at.
+  it('a run recorded in both places is counted once', () => {
+    const root = makeTmpRoot();
+    const id = add(root, ['--title', 'Just finished']);
+    const one = run(id, '2026-01-01T00:00:00.000Z', '2026-01-01T00:20:00.000Z');
+    writeRegistry(root, [one], [one]);
+    const cost = show(root, id).cost;
+    assert.strictEqual(cost.sessions, 1);
+    assert.strictEqual(cost.spentMs, 20 * 60 * 1000);
+  });
+
+  it('list --json carries the same figure show does', () => {
+    const root = makeTmpRoot();
+    const id = add(root, ['--title', 'Listed']);
+    writeRegistry(root, [run(id, '2026-01-01T00:00:00.000Z', '2026-01-01T00:45:00.000Z')]);
+    const listed = JSON.parse(runCli(root, ['list', '--json']).stdout).tasks.find((t) => t.id === id);
+    assert.deepStrictEqual(listed.cost, show(root, id).cost);
+    assert.strictEqual(listed.cost.spent, '45m 0s');
+  });
+
+  it('a task nothing ran on is absent from list --json too, not zeroed', () => {
+    const root = makeTmpRoot();
+    const ran = add(root, ['--title', 'Ran']);
+    const never = add(root, ['--title', 'Never ran']);
+    writeRegistry(root, [run(ran, '2026-01-01T00:00:00.000Z', '2026-01-01T00:05:00.000Z')]);
+    const tasks = JSON.parse(runCli(root, ['list', '--json']).stdout).tasks;
+    assert.ok(tasks.find((t) => t.id === ran).cost);
+    assert.strictEqual(tasks.find((t) => t.id === never).cost, undefined);
   });
 });
 

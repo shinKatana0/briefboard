@@ -22,9 +22,14 @@ const {
   FIELD_RE,
   MAX_LABEL_LEN,
   MAX_LABELS,
+  TASK_ID_RE,
+  BRIEF_ID_RE,
   findBriefFile,
   BRIEF_FILE_RE,
   dependencyCycles,
+  DATE_RE,
+  DATE_SHAPE,
+  stampValue,
 } = require('./parser.js');
 
 // Loose match: "looks like a task header" (starts with "## T-XXXX"), used to find
@@ -32,12 +37,9 @@ const {
 // - i.e. lines HEADER_RE fails to recognize but that were clearly meant to be a header.
 const HEADER_LOOSE_RE = /^## T-\d{4}/;
 
-// PROTOCOL.md writes `created`/`closed` as "YYYY-MM-DD HH:MM:SS", but the time
-// is optional here: earlier briefboard versions wrote the date alone (18 values
-// in this repository's own two files still are), and a task written by an older
-// version must not fail on a part that did not exist then.
-const DATE_RE = /^\d{4}-\d{2}-\d{2}( \d{2}:\d{2}:\d{2})?$/;
-const DATE_SHAPE = 'YYYY-MM-DD or YYYY-MM-DD HH:MM:SS';
+// DATE_RE / DATE_SHAPE moved to parser.js in T-0387, where the same rule now
+// clamps the two fields as they are read. Imported above rather than restated:
+// a second copy of a format is how two readers come to disagree about it.
 
 // What is wrong with a raw `- labels:` value, or nothing (T-0279). parseBacklog
 // drops a name breaking the rules, so a hand-edited file loses it on the next
@@ -63,6 +65,46 @@ function labelProblems(rawValue) {
   const kept = [...new Set(items.filter(Boolean))];
   if (kept.length > MAX_LABELS) {
     problems.push(`${kept.length} labels, and a task carries at most ${MAX_LABELS}`);
+  }
+  return problems;
+}
+
+// What is wrong with a raw `- depends:` or `- briefs:` value, or nothing
+// (T-0392). The labels rule above exists for one reason and this is the same
+// one, applied to the other two fields parseBacklog filters entry by entry:
+// what it throws away it does not record, so a hand-written
+// "- depends: T-007, T-0002" parses to a single prerequisite and the next save
+// by the CLI or by the board writes the task without the other. `depends` is
+// the costly one - the lost edge is a task free to start before the thing it
+// was waiting for.
+//
+// Read the RAW value, never `t.depends`/`t.briefs`: those are the filtered
+// arrays, which is exactly why rule 6 below cannot see a dropped entry.
+//
+// A SPELLING check and no more. An entry that is well-formed and names a task
+// or a brief that does not exist is a broken REFERENCE, and rules 4 and 6
+// report that in their own words - one message for both would make a typo in an
+// id and a pointer to an archived card read as the same error.
+const FILTERED_FIELDS = {
+  depends: { re: TASK_ID_RE, what: 'a task id T-NNNN' },
+  briefs: { re: BRIEF_ID_RE, what: 'a brief id T-NNNN-NN' },
+};
+
+function filteredEntryProblems(key, rawValue) {
+  const problems = [];
+  const spec = FILTERED_FIELDS[key];
+  // "- depends:" with nothing after it is an empty list, not an empty entry.
+  if (!spec || rawValue.trim() === '') return problems;
+  const entries = rawValue.split(',').map((s) => s.trim());
+  if (entries.some((entry) => !entry)) {
+    problems.push(`empty ${key} entry in "${rawValue}" (a stray comma - the empty string is not an id)`);
+  }
+  for (const entry of entries) {
+    if (!entry || spec.re.test(entry)) continue;
+    problems.push(
+      `unreadable ${key} entry "${entry}" in "${rawValue}" (expected ${spec.what}) - ` +
+        `the parser drops it, so the next save writes this task without it`
+    );
   }
   return problems;
 }
@@ -132,6 +174,7 @@ function validateFile(text, prefix) {
       if (key === 'labels') {
         for (const problem of labelProblems(value)) at(`${curId}: ${problem}`);
       }
+      for (const problem of filteredEntryProblems(key, value)) at(`${curId}: ${problem}`);
       continue;
     }
     // First non-field line after a header ends the fields section for this task,
@@ -144,18 +187,29 @@ function validateFile(text, prefix) {
   // `tools/task.mjs status` maintains both directions itself. Hand-editing
   // doc/backlog.md is supported though, and this validator (which the pre-commit
   // hook runs) was the only rule of the format with no guard behind it.
+  //
+  // Read through stampValue, not off `t.created`/`t.closed` directly: since
+  // T-0387 the parser empties a stamp it cannot read and keeps the text in
+  // `stampText`, so the fields alone would report a malformed date as an absent
+  // one - and the malformed-date rule, which is the reason this block exists,
+  // would report nothing at all. Imported rather than restated (it was a copy
+  // of the parser's rule until T-0409, and that rule then changed under it):
+  // what the file says a stamp is has to be one answer, or the writer and the
+  // validator come to disagree about the same line.
   for (const t of tasks) {
     const isClosed = CLOSED_STATUSES.includes(t.status);
-    if (isClosed && !t.closed) {
+    const closed = stampValue(t, 'closed');
+    if (isClosed && !closed) {
       at(`${t.id}: status "${t.status}" but no closed date (a closed task must carry the date it was closed)`);
     }
-    if (!isClosed && t.closed) {
+    if (!isClosed && closed) {
       at(
-        `${t.id}: status "${t.status}" is not closed, but closed is set to "${t.closed}" ` +
+        `${t.id}: status "${t.status}" is not closed, but closed is set to "${closed}" ` +
           `(only ${CLOSED_STATUSES.join('/')} carry a closing date; otherwise write "—")`
       );
     }
-    for (const [field, value] of [['created', t.created], ['closed', t.closed]]) {
+    for (const field of ['created', 'closed']) {
+      const value = stampValue(t, field);
       if (value && !DATE_RE.test(value)) {
         at(`${t.id}: malformed ${field} date "${value}" (expected ${DATE_SHAPE})`);
       }

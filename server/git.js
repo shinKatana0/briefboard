@@ -151,8 +151,14 @@ function runGit(gitBin, args, cwd, { timeoutMs = GIT_TIMEOUT_MS } = {}) {
  * behaves almost the same. Bounding the CALLS rather than racing the operation
  * against a timer is what keeps a git process from outliving the answer: nothing
  * is still running behind a refusal that has already been sent.
+ *
+ * `backstop` defaults to GIT_TIMEOUT_MS at every call site below; it is a
+ * parameter (T-0501) so a `createGitOps()` caller whose "git" is not a real git
+ * process — this file's own tests build one out of `process.execPath`, i.e. a
+ * real node start each call — can size the per-call ceiling to what it actually
+ * spawns, instead of borrowing the backstop sized for a real git subprocess.
  */
-const remaining = (deadline) => Math.max(1, Math.min(GIT_TIMEOUT_MS, deadline - Date.now()));
+const remaining = (deadline, backstop = GIT_TIMEOUT_MS) => Math.max(1, Math.min(backstop, deadline - Date.now()));
 
 /**
  * The board's git surface for one project.
@@ -167,12 +173,20 @@ const remaining = (deadline) => Math.max(1, Math.min(GIT_TIMEOUT_MS, deadline - 
  * `removeBudgetMs` what `removeWorktree()` — inspect AND the removal — may spend
  * (T-0316). Both are injectable so a test can reach the deadline without
  * spending it.
+ *
+ * `callTimeoutMs` is the per-call backstop `remaining()` never lets a single git
+ * invocation exceed, and it defaults to `GIT_TIMEOUT_MS` so the shipped
+ * behaviour is unchanged (T-0501). It exists for the same reason the two
+ * budgets above do: a test whose "git" is a real node start rather than a real
+ * git process needs to bound the population it actually spawns, not the one
+ * GIT_TIMEOUT_MS was sized for.
  */
 function createGitOps({
   project,
   git = 'git',
   inspectBudgetMs = INSPECT_BUDGET_MS,
   removeBudgetMs = REMOVE_WORKTREE_BUDGET_MS,
+  callTimeoutMs = GIT_TIMEOUT_MS,
 } = {}) {
   // Concurrent asks for the same task share one answer instead of multiplying
   // git processes; nothing is cached past that, so a recheck after a merge in
@@ -232,8 +246,18 @@ function createGitOps({
     // exactly, while as the first phase of `removeWorktree` it can only shrink,
     // never grow — so no caller can lend `inspect` more time than it was
     // derived for, and none can take away the backstop of a single call.
+    //
+    // With the SHIPPED constants this `min` can only pick `inspectBudgetMs`:
+    // REMOVE_WORKTREE_BUDGET_MS is the larger by design, and `inspect` is the
+    // first thing `removeWorktree` does, so the ceiling is ~4s away when it is
+    // computed. That is what let the whole composition be undone unnoticed
+    // (T-0426). It bites when `removeBudgetMs` is BELOW `inspectBudgetMs`, which
+    // is a live configuration rather than a hypothetical one — the T-0317 tests
+    // ask for a removal on a 50ms ceiling and get their refusal in 50ms rather
+    // than on the 10s per-call backstop only because of this line. Both
+    // directions of the `min` are guarded in tests/git-budget.test.js.
     const deadline = Math.min(Date.now() + inspectBudgetMs, ceiling === undefined ? Infinity : ceiling);
-    const left = () => remaining(deadline);
+    const left = () => remaining(deadline, callTimeoutMs);
     const call = (args, cwd) => runGit(git, args, cwd, { timeoutMs: left() });
 
     const found = await branchesFor(taskId, left());
@@ -384,7 +408,7 @@ function createGitOps({
     if (state.merged !== true) return { ok: false, reason: 'not-merged', detail: state.branch };
     if (state.worktreeClean !== true) return { ok: false, reason: 'dirty', detail: state.worktree };
     const removed = await runGit(git, ['worktree', 'remove', state.worktree], project, {
-      timeoutMs: remaining(deadline),
+      timeoutMs: remaining(deadline, callTimeoutMs),
     });
     if (!removed.ok) {
       return {

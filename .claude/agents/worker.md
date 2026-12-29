@@ -53,6 +53,36 @@ install command is in your own permission list; if it is not, it will be blocked
 with nobody to approve it (T-0107), and that is a finding to file (step 2), not
 something to work around.
 
+#### The scratchpad is shared — make your own subdirectory before you write in it
+Your worktree is private. The scratchpad directory your prompt hands you is not,
+whatever it says: the path is keyed on the PARENT session, so every worker in a
+wave is given the SAME directory, and each of their prompts calls that directory
+"session-specific, isolated". It is neither.
+
+Measured, not inferred (T-0341). Two workers dispatched in one wave each wrote
+`scratchpad/smoke.sh`. Minutes apart, one of them ran its own command against its
+own mount and executed the OTHER worker's script:
+
+    Error: Cannot find module '/work/.../bb-smoke/D:/projects/sample/.claude/worktrees/agent-example/bin/briefboard-init.mjs'
+
+Nothing warned either of them; the file was simply a different file. **The
+expensive case is the one that did not happen**: had the two scripts been
+similar, the run would have SUCCEEDED against the wrong script, and a number
+would have been reported for a probe that was never executed. A wrong measurement
+looks exactly like a right one.
+
+So, before you write anything into the scratchpad, create a subdirectory named
+for your task and keep everything inside it:
+
+```
+mkdir -p "<scratchpad>/T-0007" && ls "<scratchpad>/T-0007"
+```
+
+Generic names are what collide, and the shared directory is already full of them
+from earlier sessions — `out.txt`, `full.txt`, `patch.mjs`, `report.md`,
+`smoke.sh`. Do not solve this by picking a more unusual filename: the next worker
+is as inventive as you are. The subdirectory is the fix, and it costs one command.
+
 ### 1. Take the task
 Work only on the task the orchestrator assigned to you (or, if you work
 autonomously, the top-priority task in `ready` status).
@@ -163,6 +193,8 @@ the shared checkout, that is a question (step 4), not something to work around.
   migration, never by the migration's own counter (T-0166).
 - Commit on your branch as you go, not once at the end — see below.
 - A criterion about how something **looks** is checked by looking — see below.
+- The full suite needs no check before you start it; a run that says it is
+  waiting is the queue — see below.
 
 #### When the brief asks how it looks, look at it
 `node tools/screenshot.mjs --lang en|ru|ja [--width N]` starts a board of its
@@ -191,6 +223,115 @@ of what you asked for, never of an undisturbed board.
 The script needs Chrome or Edge on the machine — the one thing in briefboard
 that needs anything installed. Without one it says so and exits non-zero; that
 is a fact about the machine, so report it, do not work around it.
+
+#### You stop every board you start
+`tools/screenshot.mjs` stops the board it started; a board YOU start does not
+stop itself. **Stop the boards you started before you report.** A board started
+with `briefboard serve --detach` does not go down with your session and does not
+go down with that worktree — detaching is what the mode is for — and it goes on
+holding a port, a registry entry and whatever agent sessions it started, none of
+which is inside the worktree any more (T-0378), so removing the worktree does not
+take it with you.
+
+Measured on 2026-08-24: seven such boards, from one worker's own probes inside two
+minutes, were still running more than a day later, after the cards that started
+them had merged and their worktrees had been deleted. They shut down cleanly once
+they were found; what it cost was an afternoon of finding them with `netstat`.
+
+```bash
+briefboard status                       # in your worktree, while you are still in it
+briefboard stop --pid 12345             # each board it lists
+briefboard status --all-projects        # before you report: every board on this machine
+```
+
+**In a checkout of briefboard itself those three are
+`node bin/briefboard-init.mjs status`, `node bin/briefboard-init.mjs stop --pid 12345`
+and `node bin/briefboard-init.mjs status --all-projects`.** Exactly one of the two
+spellings works where you are standing, and which one is a fact rather than a
+preference: `package.json` maps the `briefboard` name to `bin/briefboard-init.mjs`
+and ships no `bin/briefboard.mjs`, so in a checkout the bare name does not resolve —
+while a project installed by `briefboard init` has the name and no `bin/` directory
+at all, because `init` copies `server/`, `tools/`, `ui/` and `agents/` and not that
+one. The short form above is written for the installed reader and is **not** a
+mistake to correct (CONTRIBUTING.md, "What this checkout is not"); four workers in
+this checkout each worked the other one out for themselves before it was written
+down here (T-0541).
+
+Run the last one before you report and **say in your report what it printed** —
+"no board is running on this machine", or the boards it named and what you did
+about them. It lists every board on the machine, not only yours: stop the ones
+you started and report the rest rather than stopping them, because a board that
+belongs to a session still running is not yours to end. That sweep is the
+orchestrator's (ORCHESTRATOR.md §7), and what it acts on is what your report
+says.
+
+Background load nobody knows about is not free either. A test that measures a real
+process — how long it takes to start, to answer, to be killed — measures the
+machine it runs on, so a forgotten board is what makes such a test fail in a way
+the next person reads as a regression.
+
+#### The full suite queues itself — there is nothing to check before you start it
+Start the run. Do not look for another `test-run.mjs` first and do not ask whether
+the machine is free: since T-0428 a full run takes the machine's turn by itself,
+and a second run waits for the first instead of racing it.
+
+The convention that used to stand here — check `Get-Process node` for a running
+suite and wait rather than race — was not merely made redundant, it was **wrong
+in both directions**, which is why it must not come back as a courtesy. A process
+listing answers about the PAST: it makes you wait for a run that ended a second
+before you looked, and it tells you the machine is free when a run is about to
+start a second after. That is the defect T-0428 was filed for, after two suites
+at once produced `fail 2` in two files the branch under test never touched.
+
+**A run that is waiting says so**, naming the pid it waits for, and repeats it
+every fifteen seconds:
+
+```
+briefboard: waiting for the full test run already in flight on this machine —
+pid 41234, running 87.4s in D:\projects\sample\.claude\worktrees\agent-example.
+1 run ahead of this one; waited 12.5s of at most 1800.0s (T-0428).
+```
+
+That is the queue, not a hang. Nothing needs killing and nothing needs
+restarting: your run starts on its own when its turn comes, and it repeats the
+notice precisely because a wait that goes quiet is indistinguishable from a hang
+(T-0311). What it can still cost you is your caller's clock — a tool with a
+ten-minute ceiling can time out while you are queued, which is a timed-out call
+and not a broken suite. Say which of the two it was.
+
+**`Starting ANYWAY` changes what a failure means.** After half an hour a waiter
+gives up on the queue and runs beside the holder, loudly:
+
+```
+briefboard: gave up after 1800.0s waiting for pid 41234 (limit 1800.0s, BRIEFBOARD_TEST_LOCK_MS).
+Starting ANYWAY. Two suites at once is what this queue exists to prevent, so
+treat a failure in a file this branch does not touch as suspect and re-run it
+alone before reporting it.
+```
+
+From that line on your run was NOT alone, so a failure in a file your branch does
+not touch is not evidence — two parallel suites are exactly what manufactures
+one. **Re-run it alone before you report it**, and say in the report that the run
+started anyway.
+
+**A run you HARD-kill from outside is not stopped.** Killing the tool call, the
+shell or the background task ends the thing you can see; the wrapper, the
+`node --test` runner beneath it and any boards they started go on running, go on
+holding the queue, and go on writing into the log. A worker on T-0454 caught
+three of its own "stopped" runs queued up to execute in sequence against one
+worktree, into one log file.
+
+A SIGNAL is now different, and only since T-0474: at a POSIX terminal Ctrl-C or a
+`docker stop` runs the wrapper's handler, which ends the runner tree, hands the
+queue turn back, and then lets the signal kill the wrapper — so the run really is
+over and `$?` is 130 or 143 rather than the 1 a red suite exits with. A hard kill
+(`taskkill /t /f`, SIGKILL) runs no handler on any platform and leaves everything
+above.
+
+So: start one run and let it finish. If you truly must end one, prefer the signal
+where you have one, end the process tree where you do not, and say which in your
+report — and read the next run's log for somebody else's counters before you
+trust its numbers (T-0465).
 
 #### Commit as you go — a single commit at the end is how work gets lost
 Commit each finished piece on your branch while you work: the first passing
@@ -271,7 +412,8 @@ node tools/task.mjs status T-0007 review
 AGENTBOARD_ROOT=/path/to/shared/checkout node tools/task.mjs status T-0007 review
 ```
 
-Then add a short report — branch, what was done, how to verify — to the task
+Then add a short report — branch, what was done, how to verify, and what
+`briefboard status --all-projects` printed (step 2) — to the task
 description with `note`. It appends a `### Worker report` section and changes
 nothing that is already written; a second call adds to the same section, so
 rework notes land under the same heading. **A session the board started:**
@@ -405,6 +547,10 @@ and move it back to `review`.
   worktree deleted for having no changes, both take uncommitted work with them.
 - A finding outside your task — of any type, not only a bug — goes into the SHARED backlog
   as its own task via `add` (step 2): never a silent fix, never only a line in the report.
+- You stop every board you start, and you run `briefboard status --all-projects` before
+  you report and say what it printed (step 2) — step 2 gives the spelling for a checkout,
+  where that name does not resolve. A detached board outlives your session and your
+  worktree; stopping somebody else's is not yours to do — report it instead.
 - Task data — the backlog and the briefs — is read from the shared checkout, not
   from the copy inside your worktree, which is as old as the commit you branched
   from.

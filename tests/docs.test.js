@@ -11,8 +11,10 @@ const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { spawnSync } = require('node:child_process');
 
 const { skipOutsideExport } = require('./helpers/public-tree.js');
+const { tempDir } = require('./helpers/tmp.js');
 
 const ROOT = path.join(__dirname, '..');
 const read = (file) => fs.readFileSync(path.join(ROOT, file), 'utf8').replace(/\r\n/g, '\n');
@@ -351,6 +353,37 @@ describe('an isolated worktree is documented as empty, with the way out (T-0152)
     });
   }
 
+  // T-0341: two workers in one wave are handed the SAME scratchpad path, and one
+  // overwrote the other's smoke.sh mid-measurement. The rule has to live in step
+  // 0, next to the worktree rule, because that is the only part of this document
+  // a worker reads BEFORE it writes anything.
+  for (const file of ['agents/WORKER.md', '.claude/agents/worker.md']) {
+    it(`${file}: step 0 tells the worker the scratchpad is shared, and what to do first`, () => {
+      const text = read(file);
+      const start = text.indexOf('### 0. Isolation');
+      const end = text.indexOf('### 1. Take the task');
+      assert.ok(start !== -1 && end > start, `${file} must keep step 0 and step 1`);
+      const step0 = text.slice(start, end);
+
+      // Prose wraps, so every multi-word phrase below is matched across a line
+      // break: asserting the exact spacing would make this test a reformatting
+      // alarm rather than a rule.
+      assert.match(step0, /scratchpad/i, 'the directory is named where the worker meets it');
+      // The premise the worker's own prompt gets wrong: it calls that directory
+      // isolated, so the document has to contradict it in so many words.
+      assert.match(step0, /session-specific|isolated/i, 'the claim it has to correct');
+      assert.match(step0, /parent\s+session|SAME\s+directory/i, 'why the claim is wrong');
+      // The instruction itself, and the fact that it comes BEFORE any writing.
+      assert.match(step0, /subdirectory/i, 'the fix is a directory of your own');
+      assert.match(step0, /named\s+for\s+your\s+task/i, 'named so two workers cannot pick the same one');
+      assert.match(step0, /before\s+you\s+write/i, 'and it happens before the first file');
+      // The expensive case is the silent one; a rule that only cites the crash
+      // teaches the worker to expect an error message that will not come.
+      assert.match(step0, /succeed/i, 'the failure that does not announce itself');
+      assert.match(step0, /T-0341/, 'the card that measured it');
+    });
+  }
+
   for (const file of ['agents/WORKER.md', '.claude/agents/worker.md']) {
     it(`${file}: the worker is told what an unprepared worktree looks like`, () => {
       const text = read(file);
@@ -495,6 +528,46 @@ describe('the way to ask for any free port is documented (T-0139)', () => {
   });
 });
 
+// T-0348: the format gained a field, and PROTOCOL.md is the single source of
+// truth about the format — a field the spec does not carry is a field the next
+// parser deletes (the `- depends:` loss T-0095 records). What has to be in the
+// spec is not only the name: the whole point of this field is that an absent
+// line and a `0` are different statements, and a reader who misses that writes
+// a serializer with a falsy check in it.
+describe('the recorded rework count is in the format spec (T-0348)', () => {
+  const PROTOCOL = 'agents/PROTOCOL.md';
+
+  it('agents/PROTOCOL.md carries the reworked field in the fields table', () => {
+    const text = read(PROTOCOL);
+    const row = text.split('\n').find((line) => /^\|\s*`reworked`\s*\|/.test(line));
+    assert.ok(row, 'the fields table must carry a `reworked` row');
+    assert.match(row, /T-0348/, 'the card that added it');
+    // Who writes it, and the fact that a human does not.
+    assert.match(row, /never by hand|not by hand/i, 'a hand-written value would be a guess');
+    assert.match(row, /review/, 'the transition it records');
+    // The distinction the whole design rests on.
+    assert.match(row, /absence is meaningful|absent|no line at all/i, 'an absent line says something');
+    assert.match(row, /`- reworked: 0`|explicit\s+`?0`?/, 'and it is not the same as a recorded zero');
+    assert.match(row, /plus one|number plus one/i, 'how the round is read off it');
+  });
+
+  it('agents/PROTOCOL.md no longer calls the round derived and stored nowhere', () => {
+    const text = read(PROTOCOL);
+    // The sentence T-0348 replaced. It was true under T-0329 and is not now, and
+    // a spec that still said it would send the next reader looking for a
+    // derivation the code stopped preferring.
+    assert.doesNotMatch(
+      text,
+      /round[\s\S]{0,80}derived and stored nowhere/i,
+      'the spec still describes the round as derived and stored nowhere'
+    );
+    assert.match(text, /round the\s+dispatch opens is \*\*recorded\*\*/i, 'and says what it is instead');
+    // The fallback is still real, and the spec has to keep saying so: most cards
+    // in an existing backlog carry no record at all.
+    assert.match(text, /fallback/i, 'the heading count survives as the fallback');
+  });
+});
+
 // T-0141: the step back down is only usable if a reader knows it is there, and
 // only trustworthy if the docs say what it does NOT take with it — the fear a
 // user brings to any backwards move is that something written is lost. The
@@ -582,10 +655,21 @@ describe('the backlog preamble is documented as preserved (T-0176)', () => {
 // that gets acted on. Counted from the CLI rather than from the prose, because
 // counting from the prose is what produced the claim.
 describe('the CLI reference does not close a list it does not own (T-0179)', () => {
+  // The line is built from SPECS at run time now (T-0307), so reading the source
+  // for it would find a template and not a list. Asking the CLI is the same
+  // question and a better one: what a reader of the tool actually gets.
+  let cached = null;
   function subcommands() {
-    const help = /commands: ([^'\n]+?)\s+\(see/.exec(read('tools/task.mjs'));
+    if (cached) return cached;
+    const run = spawnSync(process.execPath, [path.join(ROOT, 'tools', 'task.mjs')], {
+      cwd: ROOT,
+      encoding: 'utf8',
+    });
+    assert.strictEqual(run.status, 0, `tools/task.mjs answered nothing: ${run.stderr}`);
+    const help = /commands: (.+?)\s+\(see/.exec(run.stdout);
     assert.ok(help, 'tools/task.mjs must keep printing the list of commands it has');
-    return help[1].split('|').map((s) => s.trim());
+    cached = help[1].split('|').map((s) => s.trim());
+    return cached;
   }
 
   it('every subcommand tools/task.mjs dispatches is named in the guide', () => {
@@ -1284,6 +1368,628 @@ describe('RELEASING.md tells the truth about publishing (T-0254)', () => {
   });
 });
 
+// T-0336: v0.7.0 was tagged, and given a release page, on a commit whose CI run
+// had ALREADY failed — `git push` returning was read as the end of the release.
+// Four earlier releases were green, so nothing had ever made the omission
+// visible. The tag and the page were themselves performed every release and
+// written in no step, so there was nowhere for a check to be inserted: the fix
+// had to make them steps first.
+//
+// What is asserted here is the ORDER of the procedure and the two commands that
+// look interchangeable and are not — never the prose around them, which is free
+// to be rewritten.
+describe('RELEASING.md reads CI before it tags (T-0336)', () => {
+  // Same reasoning as the two blocks above: the export drops this file, so the
+  // public tree has nothing to read (T-0252).
+  const skip = skipOutsideExport('RELEASING.md');
+
+  // The numbered procedure only. `npm publish` appears again in the npm notes
+  // below it, and an index taken over the whole file would compare a step
+  // against a footnote.
+  const procedure = () => section('RELEASING.md', /^## Publish an update/im);
+
+  // Each act, identified by the command that performs it rather than by its
+  // step number — renumbering the list is allowed, reordering it is the defect.
+  const ACTS = [
+    ['the push', /git -C \S*briefboard-public push\b/],
+    ['the CI check', /gh run watch\b/],
+    ['the tag', /git -C \S*briefboard-public tag -a\b/],
+    ['the release page', /gh release create\b/],
+    ['the npm publish hand-off', /^\s+npm publish\b/m],
+  ];
+
+  it('push, CI, tag, page, publish — in that order', { skip }, () => {
+    const text = procedure();
+    const at = ACTS.map(([name, pattern]) => {
+      const found = text.search(pattern);
+      assert.notStrictEqual(found, -1, `the procedure must carry ${name} (${pattern})`);
+      return [name, found];
+    });
+
+    for (let i = 1; i < at.length; i += 1) {
+      assert.ok(
+        at[i - 1][1] < at[i][1],
+        `${at[i - 1][0]} must come before ${at[i][0]} — v0.7.0 was tagged on a run that had already failed`
+      );
+    }
+  });
+
+  it('names the one command whose EXIT CODE carries the verdict', { skip }, () => {
+    // `gh run watch --exit-status` returns non-zero for a failed run: measured
+    // 2026-08-24 on 32666486468 (v0.7.0) -> exit 1, and 32713392381 (v0.7.1)
+    // -> exit 0. Without the flag it reports the same thing and exits 0, which
+    // is a step that gets read as done.
+    assert.match(
+      procedure(),
+      /gh run watch[^\n]*--exit-status/,
+      'the check must be the form that fails, not the form that prints'
+    );
+  });
+
+  it('warns that `gh run view` exits 0 on a failed run', { skip }, () => {
+    // The trap this card is about, wearing a different command. Measured on
+    // 32666486468: `gh run view --json conclusion,status,displayTitle` answers
+    // `"conclusion":"failure"` and exits **0**. Anything that read its exit
+    // code would be a release gate that passes forever.
+    const text = procedure();
+    assert.match(text, /gh run view\b/, 'the readback is named');
+    const warning = text
+      .split(/\n\s*\n/)
+      .filter((paragraph) => /gh run view|run view/.test(paragraph))
+      .filter((paragraph) => /exits?\s+\*{0,2}0/.test(paragraph));
+    assert.notDeepEqual(warning, [], '`gh run view` is named without saying its exit code is 0 on a red run');
+  });
+
+  it('warns that `--commit` needs the full sha', { skip }, () => {
+    // Measured 2026-08-24: `gh run list --commit 18d56b2 ...` printed nothing
+    // and exited 0, while the same command with the full 40-character sha
+    // returned 32666486468 seconds later. A retry loop keyed on "no output
+    // yet" would therefore wait forever on a run that had already finished.
+    const text = procedure();
+    assert.match(text, /gh run list[^\n]*--commit/, 'the command that finds the run');
+    assert.match(text, /full 40-character sha/i, 'and the thing about it that silently returns nothing');
+  });
+
+  it('says the check exists only for the public repo, and why', { skip }, () => {
+    // Not a caveat: it is the reason the step sits after the push instead of
+    // beside the local suite. `gh` in the dev repo answers
+    // `failed to determine base repo: no git remotes found`, exit 1.
+    const text = procedure();
+    // Deliberately NOT a bare /no git remote/: the step quotes gh's own
+    // `failed to determine base repo: no git remotes found`, so that pattern
+    // stays satisfied by the error message even with the explanation deleted.
+    // Caught by mutation — the guard has to name the private repo.
+    assert.match(
+      text,
+      /private dev repo has NO git remote/i,
+      'the reason the check cannot happen earlier: there is no run to read until the push'
+    );
+    assert.match(text, /-R shinKatana0\/briefboard/, 'so every command names the repo explicitly');
+  });
+
+  it('a red run stops the release before all three of the things that are hard to withdraw', { skip }, () => {
+    const text = procedure();
+    const red = text.slice(text.search(/\*\*Red\*\*/));
+    assert.notStrictEqual(red, '', 'the procedure must say what a red run does');
+    assert.match(red, /no tag/i, 'no tag');
+    assert.match(red, /release page/i, 'no release page');
+    assert.match(red, /npm publish/, 'and no publish');
+    // The recovery, without which "stops here" reads as "the release is lost".
+    assert.match(red, /further commit/i, 'and how the release resumes: a further commit, tagged instead');
+  });
+});
+
+// T-0336, the other half. The workflow pinned `node-version: '22'` and nothing
+// else. That is not a detail of CI configuration: node applies `--test-timeout`
+// to the per-FILE test on 22 and does not on 24 (T-0335), so the one version CI
+// ran and the one version the maintainer runs disagree about what a green suite
+// means — and the maintainer's box is the one that cannot see the failure.
+//
+// Both properties below are structural, and both are false of the file this
+// card replaced: it had no matrix at all. Neither asserts a version number,
+// because which versions belong there is a measurement that will move; what
+// must not come back is a suite verified on exactly one runtime, or a matrix
+// that stops reporting once any member fails.
+describe('CI runs more than one Node, and says which one failed (T-0336)', () => {
+  const WORKFLOW = '.github/workflows/test.yml';
+
+  it('the suite runs on at least two Node versions', () => {
+    const text = read(WORKFLOW);
+    const matrix = /node-version:\s*\[([^\]]*)\]/.exec(text);
+    assert.ok(matrix, `${WORKFLOW} must drive npm test from a node-version matrix`);
+    const versions = matrix[1]
+      .split(',')
+      .map((entry) => entry.trim().replace(/^['"]|['"]$/g, ''))
+      .filter(Boolean);
+    assert.ok(
+      versions.length >= 2,
+      `${WORKFLOW} verifies the release on ${versions.length} Node version(s): ${versions.join(', ')} — ` +
+        'a single pin is how v0.7.0 was tagged on a red run that a green local suite could not have caught'
+    );
+  });
+
+  it('one red version does not cancel the others', () => {
+    // Without this, the matrix answers "at least one version failed" instead of
+    // naming which — and the release step that reads the run (RELEASING.md
+    // step 6) has nothing to act on beyond "stop".
+    assert.match(
+      read(WORKFLOW),
+      /fail-fast:\s*false/,
+      `${WORKFLOW} must set fail-fast: false, or a matrix cannot say WHICH version failed`
+    );
+  });
+});
+
+// T-0482, the axis T-0336 left out. That matrix crossed Node versions and
+// nothing else: every job pinned one runner, so the platform the maintainer
+// actually works on — and the one every timing number in this repository was
+// measured on — had no runner at all.
+//
+// Not symmetry for its own sake. Measured 2026-08-28 at 2f5cb27, one commit
+// seen from both sides: T-0480 failed deterministically on Linux and was a
+// load-dependent race on Windows, 0 fail on Windows 11 / node 24 against 1 fail
+// on Linux. The reverse is just as available, because the suite is
+// `spawnSync`-bound and CONTRIBUTING.md records it at 706.0s on Windows against
+// 169s on CI Linux — a defect that only a slow spawn exposes has no runner that
+// can see it.
+//
+// Structural, and naming no operating system, for the reason the T-0336 pair
+// names no version: WHICH platforms belong there is a measurement that will
+// move. What must not come back is a suite verified on exactly one of them, or
+// verified on several under names that cannot tell them apart.
+describe('CI runs the suite on more than one operating system (T-0482)', () => {
+  const WORKFLOW = '.github/workflows/test.yml';
+  const JOB = 'test';
+
+  // The suite's own job, sliced from its key at two-space indent to the next
+  // key at that indent. Same technique as the engines-floor block below, and
+  // for the same reason: this repository has no YAML parser and will not grow
+  // one for a test. It matters that the slice is the `test` job — `runs-on`
+  // appears in every job, and the property here is about the one that runs
+  // `npm test`.
+  const job = () => {
+    const text = read(WORKFLOW);
+    const start = text.search(new RegExp(`^  ${JOB}:$`, 'm'));
+    assert.notStrictEqual(start, -1, `${WORKFLOW} must carry a \`${JOB}\` job — it is what runs the suite`);
+    const rest = text.slice(start);
+    const end = rest.slice(1).search(/\n {2}[\w-]+:\n/);
+    return end === -1 ? rest : rest.slice(0, end + 1);
+  };
+
+  // Every value the matrix gives a dimension, from both forms it can be written
+  // in: the `key: [a, b]` list and the `- key: c` entry of an `include`.
+  const dimensionValues = (text, dimension) => {
+    const declarations = new RegExp(`^[ \t]*-?[ \t]*${dimension}:[ \t]*(\\S.*)$`, 'gm');
+    const values = new Set();
+    let found;
+    while ((found = declarations.exec(text)) !== null) {
+      const raw = found[1].trim().replace(/\s+#.*$/, '');
+      const items = raw.startsWith('[') ? raw.replace(/^\[|\]$/g, '').split(',') : [raw];
+      for (const item of items) {
+        const value = item.trim().replace(/^['"]|['"]$/g, '');
+        if (value) values.add(value);
+      }
+    }
+    return [...values];
+  };
+
+  it('the suite runs on at least two operating systems, and each job names the one it ran on', () => {
+    const text = job();
+
+    // The runner has to come OUT of the matrix. A literal `runs-on` is how this
+    // job looked before this card, and against one a platform dimension is
+    // decoration: it would multiply the jobs and every one of them would still
+    // run on the platform written here.
+    const runsOn = /runs-on:\s*\$\{\{\s*matrix\.([\w-]+)\s*\}\}/.exec(text);
+    assert.ok(
+      runsOn,
+      `${WORKFLOW} pins the \`${JOB}\` job's \`runs-on\` instead of taking it from the matrix — ` +
+        'then every job runs on one platform whatever else the matrix says'
+    );
+    const dimension = runsOn[1];
+
+    const platforms = dimensionValues(text, dimension);
+    assert.ok(
+      platforms.length >= 2,
+      `${WORKFLOW} runs the suite on ${platforms.length} operating system(s): ${platforms.join(', ')} — ` +
+        'one platform cannot see a defect the other manufactures, and T-0480 was both on the same commit'
+    );
+
+    // Two dimensions, so a job called `node 24` is now ambiguous: with both
+    // platforms red the checks list would show two of them and a reader could
+    // not tell which. This is T-0336's own lesson — a matrix exists to say
+    // WHICH member failed — applied to the axis it did not have.
+    const name = /^ {4}name:[ \t]*(.+)$/m.exec(text);
+    assert.ok(name, `the \`${JOB}\` job must carry a \`name\`, or the checks list shows only the job id`);
+    for (const key of [dimension, 'node-version']) {
+      assert.match(
+        name[1],
+        new RegExp(`\\$\\{\\{\\s*matrix\\.${key}\\s*\\}\\}`),
+        `the \`${JOB}\` job's name does not mention \`matrix.${key}\` — ` +
+          'a name that omits a dimension gives two different jobs the same label'
+      );
+    }
+  });
+});
+
+// T-0338: CONTRIBUTING.md's Requirements said `Node.js >= 21` and meant it for
+// everyone. Measured on Linux, one file at a time, that is false for the SUITE:
+// tests/test-run.test.js is 27 pass / 8 fail / 0 cancelled on node:21 and 35
+// pass / 0 fail on 22 and 24, so a contributor who believed the document got
+// eight failures it promised they would not.
+//
+// There are two floors, not one, and they belong to two different audiences —
+// `engines.node` promises what USING briefboard needs, the suite is what THIS
+// REPOSITORY needs, and the tarball carries no `tests/` and no
+// tools/test-run.mjs. Neither number is written in this file. Both are read out
+// of the tree — `engines.node` for one, the CI matrix for the other — because a
+// literal here would go stale exactly the way the document did, and the test
+// would then assert that two stale numbers agree.
+describe('CONTRIBUTING.md states both Node floors, and neither can drift (T-0338)', () => {
+  const WORKFLOW = '.github/workflows/test.yml';
+  const requirements = () => section('CONTRIBUTING.md', /^## Requirements/m);
+
+  const engineFloor = () => {
+    const range = JSON.parse(read('package.json')).engines.node;
+    const floor = /(\d+)/.exec(range);
+    assert.ok(floor, `engines.node is ${JSON.stringify(range)} and names no version at all`);
+    return floor[1];
+  };
+
+  // The lowest version the matrix runs `npm test` on IS the suite's floor: those
+  // jobs are the only thing that decides whether the suite passes on a version.
+  const matrixFloor = () => {
+    const matrix = /node-version:\s*\[([^\]]*)\]/.exec(read(WORKFLOW));
+    assert.ok(matrix, `${WORKFLOW} must drive npm test from a node-version matrix`);
+    const versions = matrix[1]
+      .split(',')
+      .map((entry) => Number(entry.trim().replace(/^['"]|['"]$/g, '')))
+      .filter((version) => Number.isFinite(version));
+    assert.ok(versions.length > 0, `${WORKFLOW}'s matrix names no version`);
+    return String(Math.min(...versions));
+  };
+
+  // Each bullet of the Requirements list, whole: the floors are one bullet each,
+  // and asserting on the section as a whole would let the suite's number sit in
+  // the paragraph about users and still pass.
+  // Wrapping collapsed, so rewrapping a paragraph cannot fail a test and moving
+  // a claim out of the section must. Same technique as the T-0217 block above.
+  const flat = (text) => text.replace(/\s+/g, ' ');
+  const bullets = () => requirements().split(/\n- /).slice(1);
+  const bulletAbout = (re) => bullets().filter((bullet) => re.test(bullet));
+
+  it("the user's floor is the one engines.node promises", () => {
+    const using = bulletAbout(/engines\.node/);
+    assert.notDeepEqual(using, [], 'no bullet ties a floor to `engines.node`');
+    assert.ok(
+      using.some((bullet) => bullet.includes(`>= ${engineFloor()}`)),
+      `the bullet about engines.node must state >= ${engineFloor()}, the floor package.json actually promises`
+    );
+  });
+
+  it("the suite's floor is the lowest version CI runs the suite on", () => {
+    const suite = bulletAbout(/suite/i);
+    assert.notDeepEqual(suite, [], "no bullet states what running this repository's suite needs");
+    assert.ok(
+      suite.some((bullet) => bullet.includes(`>= ${matrixFloor()}`)),
+      `the bullet about the suite must state >= ${matrixFloor()}, the lowest version ${WORKFLOW} runs it on`
+    );
+  });
+
+  // The assertion that fails if the document goes back to one number. Both cases
+  // above would still pass with the matrix lowered to the engines floor and the
+  // document following it down — this is what says the two are different things.
+  it('they are two different numbers, and the suite needs the higher one', () => {
+    const engines = Number(engineFloor());
+    const suite = Number(matrixFloor());
+    assert.ok(
+      suite > engines,
+      `the suite floor (${suite}) must be above the floor engines.node promises (${engines}) — ` +
+        'one number for both audiences is the claim T-0338 was filed on'
+    );
+  });
+
+  // Without this the two numbers read as a contradiction rather than as a split,
+  // and the next reader closes the gap by raising `engines.node` — which would
+  // make the package's promise smaller than the truth for no reason.
+  it('says why the two can differ: the package does not carry the test tooling', () => {
+    const text = flat(requirements());
+    assert.match(text, /files.{0,40}package\.json|package\.json.{0,40}files/, 'the allowlist that separates them');
+    assert.match(text, /tools\/test-run\.mjs/, 'named, because that is the file the suite needs and the tarball lacks');
+  });
+
+  // The suite floor is a measurement, and this document quotes its measurements
+  // with the figure that makes them one. `cancelled 0` is that figure here:
+  // without it the eight failures could be a loaded machine rather than node.
+  it('the suite floor is quoted with the measurement behind it', () => {
+    const text = flat(requirements());
+    assert.match(text, /cancelled/i, 'the figure that makes it the node version and not the machine');
+    assert.match(text, /T-0338/, 'and the card that measured it');
+  });
+
+  // The number is stated in two places and one of them is a code comment, which
+  // is exactly where a corrected fact fails to reach.
+  it('every Node version `npm test` claims in this document is the suite floor', () => {
+    const running = section('CONTRIBUTING.md', /^## Running the tests/m);
+    const claimed = [...running.matchAll(/Node(?:\.js)? >= (\d+)/g)].map((m) => m[1]);
+    assert.notDeepEqual(claimed, [], 'the section that shows `npm test` must say what it needs');
+    for (const version of claimed) {
+      assert.strictEqual(
+        version,
+        matrixFloor(),
+        `\`npm test\` is documented as needing Node >= ${version} where the suite's floor is ${matrixFloor()}`
+      );
+    }
+  });
+});
+
+// T-0339: `engines.node` promised a floor that nothing checked. Every job in the
+// matrix runs `npm test`, whose own floor is 22 (T-0338), so a `21` entry there
+// would be permanently red for a reason no user of the package ever meets — and
+// leaving it out meant the advertised floor was verified by nothing at all.
+//
+// The job that closes it runs the PRODUCT on that version instead: the packed
+// tarball, installed into an empty project, then the CLI and the board. What
+// makes it a check rather than a second declaration is that it never names a
+// version — it reads one out of `engines.node`, so lowering the floor moves the
+// job onto the version the package now claims.
+describe('the floor engines.node claims is verified by something that can pass on it (T-0339)', () => {
+  const WORKFLOW = '.github/workflows/test.yml';
+  const JOB = 'engines-floor';
+
+  // The job's own block: from its key at two-space indent to the next key at
+  // that indent, or the end. Sliced rather than parsed because this repository
+  // has no YAML parser and will not grow one for a test.
+  const job = () => {
+    const text = read(WORKFLOW);
+    const start = text.search(new RegExp(`^  ${JOB}:$`, 'm'));
+    assert.notStrictEqual(start, -1, `${WORKFLOW} must carry a \`${JOB}\` job — nothing else checks engines.node`);
+    const rest = text.slice(start);
+    const end = rest.slice(1).search(/\n {2}[\w-]+:\n/);
+    return end === -1 ? rest : rest.slice(0, end + 1);
+  };
+
+  // The floor step alone, not the whole job. Caught by mutation: the step's
+  // `set -euo pipefail` could be deleted and the case below still passed,
+  // because the SMOKE step further down carries a line of its own that the
+  // pattern was happy with.
+  const floorStep = () => {
+    const text = job();
+    const start = text.search(/^ {6}- id: floor$/m);
+    assert.notStrictEqual(start, -1, `${JOB} must compute the floor in a step of its own`);
+    const rest = text.slice(start);
+    const end = rest.slice(1).search(/\n {6}- /);
+    return end === -1 ? rest : rest.slice(0, end + 1);
+  };
+
+  // The inline program the floor step runs, taken out of the workflow and run
+  // here against fixtures. Asserting on its TEXT would say nothing about what it
+  // does with an `engines.node` it cannot read, which is the case that went
+  // wrong: piped into $GITHUB_OUTPUT it printed the error and exited 0.
+  const floorProgram = () => {
+    const program = /node -e '([\s\S]*?)'/.exec(floorStep());
+    assert.ok(program, `the ${JOB} job must read the version with an inline node program`);
+    return program[1];
+  };
+
+  const runFloorOn = (engines) => {
+    const dir = tempDir('engines-floor-');
+    fs.writeFileSync(
+      path.join(dir, 'package.json'),
+      JSON.stringify({ name: 'fixture', version: '0.0.0', engines: { node: engines } })
+    );
+    return spawnSync(process.execPath, ['-e', floorProgram()], { cwd: dir, encoding: 'utf8' });
+  };
+
+  it('the job runs the product, and never the suite', () => {
+    const text = job();
+    assert.doesNotMatch(
+      text,
+      /npm test\b/,
+      `${JOB} must not run \`npm test\`: the suite's floor is above the one this job exists to check`
+    );
+    assert.match(text, /npm pack\b/, 'it packs the tarball');
+    assert.match(text, /npm install\b/, 'and installs it, so what runs is what a user receives');
+    assert.match(text, /"\$bb" init|briefboard init/, 'then drives the CLI');
+    assert.match(text, /api\/board/, 'and asks the board for the task the CLI wrote');
+  });
+
+  // The load-bearing property. A pinned version here turns the check back into a
+  // declaration that happens to be run: the floor could be lowered to anything
+  // and this job would go on passing on the version somebody typed.
+  it('the version it installs is read out of engines.node, never written here', () => {
+    const text = job();
+    assert.match(text, /engines\.node/, 'the floor comes from the package');
+    assert.match(
+      text,
+      /node-version:\s*\$\{\{\s*steps\.\w+\.outputs\.\w+\s*\}\}/,
+      `${JOB} must install the version it computed, not one written in the workflow`
+    );
+    assert.doesNotMatch(
+      text,
+      /node-version:\s*['"]?\d/,
+      `${JOB} pins a Node version of its own — then lowering engines.node changes nothing here`
+    );
+  });
+
+  it('reads the floor out of a range', () => {
+    const found = runFloorOn('>=21');
+    assert.strictEqual(found.status, 0, found.stderr);
+    assert.strictEqual(found.stdout.trim(), '21', 'the floor of `>=21` is 21');
+  });
+
+  it('a lowered floor moves the job onto the version the package now claims', () => {
+    const found = runFloorOn('>=14');
+    assert.strictEqual(found.status, 0, found.stderr);
+    assert.strictEqual(
+      found.stdout.trim(),
+      '14',
+      'lowering engines.node must move this job, or the check verifies a number nobody promised'
+    );
+  });
+
+  // Measured 2026-08-24: with the program piped into $GITHUB_OUTPUT the step
+  // took `tee`'s status, so `">=lts"` printed the error and the job went green.
+  // A check that exits 0 when it could not see is the failure this job exists to
+  // prevent, wearing the job's own clothes.
+  it('an engines.node it cannot read fails the job instead of passing it', () => {
+    const found = runFloorOn('>=lts');
+    assert.notStrictEqual(found.status, 0, 'a range with no version in it must fail the step, not skip the check');
+    assert.match(found.stderr, /names no version/, 'and say what it could not read');
+  });
+
+  // The same trap one level up: the step around the program must not swallow a
+  // non-zero status on its way to $GITHUB_OUTPUT.
+  it('the step around it does not pipe that exit code away', () => {
+    const text = floorStep();
+    assert.match(text, /set -euo pipefail/, 'the floor step fails on the first command that fails');
+    assert.doesNotMatch(
+      text,
+      /node -e '[\s\S]*?'\s*\|/,
+      'the program is piped, so the step reports the last command in the pipeline instead of the program'
+    );
+  });
+});
+
+// T-0340: eight things were done at every release and written in no step —
+// performed because the person performing them remembered, which is a step that
+// stops happening the first time somebody else does the release. T-0336 fixed
+// the same shape for the tag and the release page, made from no instruction
+// across seven tags and nine pages.
+//
+// Two of the eight carry more than the rest and are asserted as such: reading
+// the commit author OUT OF THE COMMIT, which is what keeps a personal address
+// out of a public repository, and the `npm pack --dry-run` shasum against the
+// registry's `dist.shasum`, which is the only thing connecting the tree that was
+// audited to the tarball users install.
+describe('RELEASING.md carries the checks that were only ever remembered (T-0340)', () => {
+  // Same reasoning as the blocks above: the export drops this file, so the
+  // public tree has nothing to read (T-0252).
+  const skip = skipOutsideExport('RELEASING.md');
+
+  // The numbered procedure only. `npm pack --dry-run` and `npm view` both appear
+  // again in the npm notes and the Status section below it, and an index taken
+  // over the whole file would compare a step against a footnote.
+  const procedure = () => section('RELEASING.md', /^## Publish an update/im);
+  const paragraphsAbout = (text, re) => text.split(/\n\s*\n/).filter((paragraph) => re.test(paragraph));
+
+  it('the export audit is a step, and it is over before anything is pushed', { skip }, () => {
+    const text = procedure();
+    const audit = text.search(/_authToken/);
+    const push = text.search(/git -C \S*briefboard-public push\b/);
+    assert.notStrictEqual(audit, -1, 'the procedure must carry the audit for personal data');
+    assert.ok(audit < push, 'an audit after the push is an audit of public history, which the Rules forbid rewriting');
+    assert.match(text, /absolute path/i, 'absolute paths');
+    assert.match(text, /test@briefboard\.invalid/, 'the only address that belongs in the tree');
+    // Added 2026-08-24 after a day spent on a tester's cards: the one item on
+    // the list nobody would think to grep for.
+    assert.match(text, /project whose reports|tester/i, "and the name of somebody else's project");
+    assert.match(text, /`?RELEASING\.md`? is absent/i, 'and that this file did not travel');
+  });
+
+  it('the commit author is read out of the commit, not out of the config', { skip }, () => {
+    const text = procedure();
+    assert.match(text, /log -1 --format/, 'the command that reads the author off the commit itself');
+    assert.match(text, /users\.noreply\.github\.com/, 'and the identity it has to be');
+    // The sentence that makes it a check rather than a habit. Without it the
+    // step reads as "the config is set up right", which is what it is not:
+    // `user.email` answers what the NEXT commit will use.
+    const why = paragraphsAbout(text, /git config user\.email/);
+    assert.notDeepEqual(why, [], 'the config is named nowhere as the thing this check deliberately does not trust');
+  });
+
+  it('what changed is counted, and a deletion is what it looks for', { skip }, () => {
+    const text = procedure();
+    assert.match(text, /show --stat/, 'the command that shows the size of the release commit');
+    assert.match(text, /deleted/i, 'and the thing the count exists to catch');
+  });
+
+  it('the tagger identity is read out of the tag', { skip }, () => {
+    // Not the commit author's check twice: an annotated tag carries an identity
+    // of its own, so a correct commit says nothing about it.
+    assert.match(
+      procedure(),
+      /taggeremail|taggername/,
+      'the tag has an identity of its own, and nothing reads it back'
+    );
+  });
+
+  it('the release page is checked for the three things that make it invisible', { skip }, () => {
+    const text = procedure();
+    assert.match(text, /gh release view\b/, 'the page is read back after it is created');
+    assert.match(text, /isDraft/, 'a draft nobody but the author can see');
+    assert.match(text, /isPrerelease/, 'a pre-release that is not offered as current');
+    assert.match(text, /isLatest/, 'and that it is the one a visitor lands on');
+  });
+
+  it('the shasum is measured before the publish and compared with the registry after', { skip }, () => {
+    const text = procedure();
+    const pack = text.search(/npm pack --dry-run/);
+    const publish = text.search(/^\s+npm publish\b/m);
+    // Anchored to a line of its own: step 11 QUOTES `npm view briefboard
+    // version` in its prose, and a loose pattern for one of these commands is
+    // satisfied by a sentence about it with the step deleted (the mistake
+    // T-0336's public-repo guard was caught making).
+    const registry = text.search(/^\s+npm view briefboard dist\.shasum$/m);
+    assert.notStrictEqual(pack, -1, 'the procedure must take the tarball shasum');
+    assert.notStrictEqual(registry, -1, 'and read the registry back for it');
+    assert.ok(pack < publish, 'measured before the publish, or it is not the tree that was audited');
+    assert.ok(publish < registry, 'and read off the registry after, or there is nothing there yet');
+    // The two numbers on their own are two numbers; the step has to say they
+    // must be EQUAL, which is the whole content of the check.
+    //
+    // Deliberately NOT a bare /audited tree/i: step 10 quotes "the audited tree
+    // is the shipped tree" as the phrase this proves, so that pattern stays
+    // satisfied with the comparison itself deleted. Caught by mutation, the
+    // same way T-0336's public-repo guard was.
+    const compared = paragraphsAbout(text, /dist\.shasum/).filter((paragraph) =>
+      /\bequal|identical|\bmatch/i.test(paragraph)
+    );
+    assert.notDeepEqual(compared, [], 'the registry shasum is named without saying it has to equal the packed one');
+  });
+
+  it('the publish is confirmed to have landed', { skip }, () => {
+    assert.match(
+      procedure(),
+      /^\s+npm view briefboard version$/m,
+      'until the registry answers the new version the release is not done, whatever the tag says'
+    );
+  });
+
+  it('writing the release record is a step, not a convention', { skip }, () => {
+    const text = procedure();
+    assert.match(text, /### Release record/, 'the section it writes');
+    assert.match(text, /task\.mjs note/, 'and the command that writes it');
+  });
+
+  // The order is the claim: each of these is performed where it can still change
+  // the outcome. The audit before the push, the shasum before the publish, the
+  // registry read after it. Renumbering the list is allowed; reordering it is
+  // the defect, so every act is found by its command and never by its number.
+  it('audit, push, CI, tag, page, pack, publish, registry, record — in that order', { skip }, () => {
+    const text = procedure();
+    const ACTS = [
+      ['the export audit', /_authToken/],
+      ['the push', /git -C \S*briefboard-public push\b/],
+      ['the CI check', /gh run watch\b/],
+      ['the tag', /git -C \S*briefboard-public tag -a\b/],
+      ['the release page', /gh release create\b/],
+      ['the tarball shasum', /npm pack --dry-run/],
+      ['the npm publish hand-off', /^\s+npm publish\b/m],
+      ['the registry read-back', /^\s+npm view briefboard dist\.shasum$/m],
+      ['the release record', /### Release record/],
+    ];
+    const at = ACTS.map(([name, pattern]) => {
+      const found = text.search(pattern);
+      assert.notStrictEqual(found, -1, `the procedure must carry ${name} (${pattern})`);
+      return [name, found];
+    });
+    for (let i = 1; i < at.length; i += 1) {
+      assert.ok(at[i - 1][1] < at[i][1], `${at[i - 1][0]} must come before ${at[i][0]}`);
+    }
+  });
+});
+
 // T-0296: `update`'s category table is written five times — `CATEGORIES` in
 // bin/briefboard-init.mjs, a table in each of the three guides, and a prose list
 // in README.md — and until now nothing counted them against each other. T-0294
@@ -1484,4 +2190,832 @@ describe('the guide shows the three dispatches side by side (T-0333)', () => {
     assert.match(text, /registry/i, 'a live session is read from the registry, not from the status');
     assert.match(text, /### Session questions/, 'and what this replaces is named, not hinted at');
   });
+});
+
+// T-0375. A mechanism nobody can see failing is not a fix, and neither is a rule
+// nobody wrote down. The cleanup section is where a worktree is removed, so it is
+// where the sentence about the board inside it has to be — together with the
+// command that finds the board when somebody skips the sentence, which is the
+// half the incident actually cost an afternoon for.
+describe('the orchestrator stops a detached board before removing its worktree (T-0375)', () => {
+  const ORCHESTRATOR = 'agents/ORCHESTRATOR.md';
+  const prose = (text) => text.replace(/\s+/g, ' ');
+
+  it(`${ORCHESTRATOR}: the rule is in the cleanup section, where the removal happens`, () => {
+    const text = prose(section(ORCHESTRATOR, /^### 7\. Maintenance/m));
+
+    assert.match(text, /Stop the worktree's detached boards before you remove it/i, 'the rule itself');
+    assert.match(text, /briefboard stop --pid/, 'the command, not just the idea');
+    // The reason, without which the rule reads as a tidiness preference and is the
+    // first thing an editing pass drops.
+    assert.match(text, /does not go down with that worktree/i, 'why the board is still there at all');
+    assert.match(text, /agent sessions/i, 'and what an unwatched board is holding');
+    assert.match(text, /seven/i, 'the measurement that paid for the rule');
+  });
+
+  it(`${ORCHESTRATOR}: and how the board is found when the rule is skipped`, () => {
+    const text = prose(section(ORCHESTRATOR, /^### 7\. Maintenance/m));
+
+    // The whole point of the mechanism: the rule can be skipped, and when it is,
+    // the failure has to be visible to a command rather than to `netstat`.
+    assert.match(text, /briefboard status --all-projects/, 'the listing that survives the project');
+    assert.match(text, /briefboard stop --pid \d+ --all-projects/, 'and the command that stops such a board');
+    assert.match(text, /netstat/, 'against what it replaces, so the cost is on the page');
+    assert.match(text, /refuses to guess|refuses/i, 'and that stop still will not act on a pid it was not given');
+  });
+});
+
+// T-0374. The other half of that rule, on the side that actually leaked: the
+// seven boards were a WORKER's own probes, and nothing mechanical reaches a
+// process started by hand outside the suite and outside the board. So the
+// instrument is a written rule — and a written rule holds only while the
+// sentence is on the page, which is what this asserts.
+//
+// It has to say three things, and each of them is a separate way the rule fails:
+// stop what you started (or nothing does), check before you report (or nobody
+// learns you did not), and do NOT stop somebody else's (or a worker ends a
+// session that is still running, which is the opposite mistake).
+describe('the worker stops the boards it started, and reports the sweep (T-0374)', () => {
+  const prose = (text) => text.replace(/\s+/g, ' ');
+  const RULE = /^#### You stop every board you start/m;
+
+  for (const file of ['agents/WORKER.md', '.claude/agents/worker.md']) {
+    it(`${file}: the rule is in step 2, where a worker starts a board`, () => {
+      const text = prose(section(file, RULE));
+
+      assert.match(text, /Stop the boards you started before you report/i, 'the rule itself');
+      assert.match(text, /briefboard stop --pid \d+/, 'the command, not just the idea');
+      // The same reason ORCHESTRATOR.md §7 gives, in the same words: without it
+      // the rule reads as a tidiness preference and is the first thing an
+      // editing pass drops.
+      assert.match(text, /does not go down with that worktree/i, 'why the board is still there at all');
+      assert.match(text, /agent sessions/i, 'and what an unwatched board is holding');
+      assert.match(text, /seven/i, 'the measurement that paid for the rule');
+    });
+
+    it(`${file}: the check happens before the report, and the report carries it`, () => {
+      const rule = prose(section(file, RULE));
+      assert.match(rule, /briefboard status --all-projects/, 'the listing that survives the project');
+      // The instruction, not the comment in the code block: a `# before you
+      // report` beside the command satisfies any assertion about when it runs
+      // while saying nothing about the report, which is where the answer has to
+      // end up.
+      assert.match(rule, /say in your report what it printed/i, 'and that what it printed is reported');
+
+      // A check nobody reads is not a check: the reviewer sees the report, not
+      // the worker's terminal, so the listing has to reach step 3.
+      const submit = prose(section(file, /^### 3\. Submit for review/m));
+      assert.match(submit, /briefboard status --all-projects/, 'step 3 asks for what the listing printed');
+    });
+
+    it(`${file}: and it does not turn the worker into a sweeper of everyone's boards`, () => {
+      const text = prose(section(file, RULE));
+
+      // `--all-projects` lists the whole machine. A worker that acts on all of it
+      // ends a session that is still running — which is why the seven were left
+      // standing when they were found, and why the sweep stayed with the
+      // orchestrator (ORCHESTRATOR.md §7).
+      assert.match(text, /not yours to end/i, "somebody else's board is not the worker's to stop");
+      assert.match(text, /report the rest/i, 'what it does with them instead');
+      assert.match(text, /ORCHESTRATOR\.md/, 'and whose the sweep is');
+    });
+  }
+});
+
+// T-0422. T-0384 built the review record and documented its FORMAT; nothing told
+// the one agent that would ever write a row that it exists. A shelf with no user
+// stays empty, and every card goes on being accepted by a prose verdict alone —
+// which is the state the record was filed against. So the instrument is again a
+// written rule, in the section where the review actually happens, and a written
+// rule holds only while the sentence is on the page.
+//
+// Three things have to be there, and each is a separate way the rule fails:
+// read it before accepting (or the absence is never seen), write rows with the
+// verdicts and the typed evidence (or the reviewer does not know what a row can
+// say), and write NOTHING when no per-criterion work was done (or a record of
+// `insufficient-evidence` everywhere makes the absence unmeasurable, and T-0420
+// is left arguing from noise).
+describe('the reviewer is told the review record exists, and what not to do with it (T-0422)', () => {
+  const ORCHESTRATOR = 'agents/ORCHESTRATOR.md';
+  const prose = (text) => text.replace(/\s+/g, ' ');
+  const review = () => prose(section(ORCHESTRATOR, /^### 5\. Review/m));
+
+  it(`${ORCHESTRATOR}: the record is read before the card is accepted`, () => {
+    const text = review();
+
+    assert.match(text, /Read the record before you accept/i, 'the rule itself');
+    assert.match(text, /node tools\/task\.mjs review-record T-0007/, 'the command, not just the idea');
+    // What the read is FOR. Without these the instruction reads as a formality,
+    // and a formality is skipped: the point is that the absence is what shows.
+    assert.match(text, /criteria with no row/i, 'the criteria nobody reviewed');
+    assert.match(text, /no evidence at all/i, 'and the verdicts resting on nothing');
+    assert.match(text, /stale/i, 'and the rows a later brief edit invalidated');
+  });
+
+  it(`${ORCHESTRATOR}: a row's verdict and its typed evidence are both on the page`, () => {
+    const text = review();
+
+    // The write, with its flags — the same reason the §7 rule carries `stop --pid`.
+    assert.match(text, /review-record T-0007 --criterion 3 --verdict/, 'the write command');
+    // All three verdicts. The backticks keep `satisfied` from matching inside
+    // `not-satisfied`, which would let two thirds of the set go missing unnoticed.
+    assert.match(text, /`satisfied`/, 'satisfied');
+    assert.match(text, /`not-satisfied`/, 'not-satisfied');
+    assert.match(text, /`insufficient-evidence`/, 'insufficient-evidence, the one prose could never express');
+
+    // The property the whole record rests on: a reviewer types a TYPE, never a
+    // class, so "the worker says so" cannot be filed as "I saw it". If this
+    // sentence goes, the format still refuses the promotion — but the reviewer
+    // meeting the command here no longer knows that is why the field is missing.
+    assert.match(text, /class comes with the type/i, 'the class is a property of the type');
+    assert.match(text, /REPORTED/, 'and the classes are named');
+    assert.match(text, /OBSERVED/, 'so the difference the record exists to keep is visible');
+    assert.match(text, /AI_INFERRED/, 'including the one no model may write a verdict from');
+    assert.match(text, /agents\/PROTOCOL\.md/, 'the format the practice defers to');
+    assert.match(text, /format wins/i, 'and which of the two is wrong when they disagree');
+  });
+
+  it(`${ORCHESTRATOR}: an empty record is the right answer, and done is not gated on one`, () => {
+    const text = review();
+
+    assert.match(text, /writes nothing/i, 'what a reviewer with no per-criterion work does');
+    assert.match(text, /NO review record/, 'and what the read then says, which is true');
+    assert.match(text, /unmeasurable/i, 'why a row of insufficient-evidence everywhere is worse than none');
+
+    // The constraint this section was written inside: T-0420 decides from data
+    // whether `done` should be gated. A rule here that required a record would
+    // be that gate in prose, decided before the numbers — so the sentence saying
+    // it is not required is load-bearing, not a hedge, and is asserted as such.
+    // No negative assertion is attempted against a future gating phrasing: it
+    // would match wordings, not meanings, and this positive sentence is what an
+    // editing pass would have to delete to introduce the gate.
+    assert.match(text, /offered, not required/i, 'the record is offered');
+    assert.match(text, /`done` is not gated on it/i, 'and accepting a card does not wait on one');
+  });
+});
+
+// T-0423. Two documents described a /rework the code had stopped performing, and
+// they were wrong for different reasons — which is why both halves are asserted
+// here rather than one standing in for the other.
+//
+// The first half is new (T-0390): a live session no longer means "refused before
+// anything is written". That holds only for a session of THIS board's; one on a
+// second board on the same project is invisible to the guard, so the transition
+// and the round are written, the registry file refuses the dispatch, and both are
+// given back — a 200 with `rolledBack: true` and `status: review`, not a 409. A
+// machine caller reads §3.6 and acts on the status code, so the distinction
+// belongs to the contract and not to a reader's goodwill.
+//
+// The second half was false from the day T-0348 shipped: the guide went on
+// calling the round derived and stored nowhere while `- reworked:` was being
+// written on every exit from review. It survived because the sentence was true
+// when it was written, which is the failure mode a doc test is for.
+describe('the documents describe the rework the code performs (T-0423)', () => {
+  const PROTOCOL = 'agents/PROTOCOL.md';
+  const GUIDE = 'doc/guide/guide.en.md';
+  const prose = (text) => text.replace(/\s+/g, ' ');
+
+  // The one bullet, not the file: §3.6 documents a dozen endpoints, and every
+  // token below appears somewhere among the others. A claim checked against three
+  // thousand lines is not checked at all.
+  const reworkEndpoint = () => {
+    const text = read(PROTOCOL);
+    const start = text.indexOf('- `POST /api/task/:id/rework`');
+    assert.notStrictEqual(start, -1, `${PROTOCOL} must document POST /api/task/:id/rework`);
+    const rest = text.slice(start + 1);
+    const end = rest.indexOf('\n   - `POST ');
+    return prose(end === -1 ? rest : rest.slice(0, end));
+  };
+
+  const reworkSection = () => prose(section(GUIDE, /^#{3,4} Sending it back: a rework round/im));
+
+  it(`${PROTOCOL}: the rework endpoint gives both outcomes of a live session, and names rolledBack`, () => {
+    const text = reworkEndpoint();
+
+    assert.match(text, /`already-running`/, 'the class both refusals carry');
+    // The refusal that still happens before any write, and the one that no
+    // longer does. Both status codes must be on the page: a contract that names
+    // only one of them is what sent the caller looking for a 409 it will not get.
+    assert.match(text, /409/, 'this board\'s own session is refused before the write');
+    assert.match(text, /\*\*200\*\*|\b200\b/, 'and another board\'s is answered 200 after it');
+    assert.match(text, /second board on the same project|another board|other board/i,
+      'whose session makes the difference');
+    assert.match(text, /`rolledBack: true`|`rolledBack`/,
+      'the field that says which of the two happened');
+    assert.match(text, /`status: review`|status.{0,12}`review`/,
+      'and the status that answer carries');
+  });
+
+  it(`${PROTOCOL}: the two are not offered as two refusal classes`, () => {
+    const text = reworkEndpoint();
+    // The trap this bullet was rewritten around: `already-running` is one class
+    // and could not be anything else, so a reader must be told to key on
+    // `rolledBack` rather than on a reason string — which is exactly what the
+    // server does at that call site.
+    assert.match(text, /class in both|same class|either way/i, 'the class does not distinguish them');
+    assert.match(text, /tells them apart|says which/i, 'and what does');
+  });
+
+  it(`${GUIDE}: the rework section says a live session can be refused after the write`, () => {
+    const text = reworkSection();
+
+    assert.match(text, /second board on the same project/i, 'the case the guard cannot see');
+    assert.match(text, /`rolledBack`/, 'what the answer carries');
+    assert.match(text, /`review` again|back to \*\*`review`\*\*/i, 'and where the card ends up');
+  });
+
+  it('no English document calls the rework round derived and stored nowhere', () => {
+    for (const file of ['README.md', PROTOCOL, GUIDE]) {
+      const text = read(file);
+      // The three spellings the claim was actually written in. T-0348 added
+      // `- reworked:` and left every one of them standing.
+      //
+      // Tied to the word `round`, and not left as a bare phrase: `stored
+      // nowhere` is a TRUE sentence a few lines further down README's CLI
+      // reference, where it says `acceptance-review`'s AI result is printed and
+      // written to no card. A negative assertion broad enough to catch this
+      // claim anywhere would forbid that one too — which is how a doc test
+      // starts deleting correct sentences.
+      assert.doesNotMatch(
+        text,
+        /\bround\b[\s\S]{0,120}stored nowhere/i,
+        `${file} still says the rework round is stored nowhere`
+      );
+      assert.doesNotMatch(text, /derived,? never stored/i, `${file} still calls the round never stored`);
+      assert.doesNotMatch(
+        text,
+        /no field is added to the backlog/i,
+        `${file} still says the backlog gains no field for the round`
+      );
+    }
+  });
+
+  it(`${GUIDE}: it says where the round is written instead, and that the count is the fallback`, () => {
+    const text = reworkSection();
+
+    assert.match(text, /`- reworked:`/, 'the field the transition writes');
+    assert.match(text, /fallback/i, 'the heading count survives, as the fallback it now is');
+    // The half a reader acts on: a round given back is not a round, and the
+    // record goes back with the status. Without this the field reads as a
+    // counter that only ever grows.
+    assert.match(text, /takes the record back out|puts the recorded count back/i,
+      'a dispatch that started nothing un-writes it');
+  });
+
+  it(`${GUIDE}: the --json reference no longer derives the round as its first answer`, () => {
+    const cli = prose(section(GUIDE, /^#{3,4} `rework` — send a card in `review` back/im));
+    assert.match(cli, /`- reworked:`/, 'the recorded count is what `round` is read from');
+    assert.match(cli, /fallback/i, 'and the derivation is named as the fallback');
+  });
+});
+
+// T-0433. T-0428 replaced racing with a queue in tools/test-run.mjs, and the
+// mechanism is invisible from the outside: what an agent meets is a notice it has
+// never been told about. Two things then go wrong on their own — a wait that
+// prints gets read as a hang and killed, and a `Starting ANYWAY` run gets read as
+// a clean measurement. Neither is recoverable later: the reviewer sees the report,
+// not the log.
+//
+// So each document has to carry three claims, and each is a distinct failure:
+// there is nothing to check first (or the old convention comes back as a
+// courtesy), the waiting notice is the queue (or it is killed), and `Starting
+// ANYWAY` costs a failure its credibility (or a manufactured red is filed as a
+// regression).
+describe('the role documents describe the test queue, not a check before it (T-0433)', () => {
+  const prose = (text) => text.replace(/\s+/g, ' ');
+  const WORKER_RULE = /^#### The full suite queues itself/m;
+  const REVIEW = /^### 5\. Review/m;
+
+  const passages = [
+    ['agents/WORKER.md', WORKER_RULE],
+    ['.claude/agents/worker.md', WORKER_RULE],
+    ['agents/ORCHESTRATOR.md', REVIEW],
+  ];
+
+  for (const [file, heading] of passages) {
+    it(`${file}: a full run takes the machine's turn, so nothing is checked first`, () => {
+      const text = prose(section(file, heading));
+
+      assert.match(text, /takes the machine's turn/i, 'what the run does by itself');
+      assert.match(text, /T-0428/, 'the card that made it true, so the claim can be checked');
+      assert.match(text, /second run waits/i, 'and what the other run does instead of racing');
+    });
+
+    it(`${file}: the waiting notice is named as the queue rather than a hang`, () => {
+      const text = prose(section(file, heading));
+
+      // The literal line, not a paraphrase: an agent matches what it sees on
+      // screen against what it was told, and `waiting for the full test run` is
+      // what tools/test-run.mjs actually prints.
+      assert.match(text, /waiting for the full test run already in flight/, 'the notice as it is printed');
+      assert.match(text, /pid/i, 'which names the pid it waits for');
+      assert.match(text, /not a hang/i, 'and the reading that would otherwise kill it');
+    });
+
+    it(`${file}: \`Starting ANYWAY\` is what costs a failure its credibility`, () => {
+      const text = prose(section(file, heading));
+
+      assert.match(text, /Starting ANYWAY/, 'the line that appears in the log');
+      // The consequence, which is the whole reason the line is documented: after
+      // it the run was not alone, and a red in an untouched file is what two
+      // suites at once manufacture.
+      assert.match(text, /not evidence/i, 'what such a failure is worth');
+      assert.match(text, /re-run/i, 'and what is done about it before it is believed');
+      assert.match(text, /does not touch/i, 'in a file the branch never touched');
+    });
+
+    it(`${file}: no sentence sends an agent to look for a running suite first`, () => {
+      const text = read(file);
+      // A flat `doesNotMatch` on `Get-Process` would forbid the passage itself,
+      // which names the old convention in order to bury it (T-0348 is the same
+      // shape: a negative assertion broad enough to catch the claim anywhere
+      // deletes the correct sentence too). So every mention is required to sit
+      // inside a sentence that forbids it — reintroduced as a plain directive,
+      // it has none of these words around it.
+      const forbids = /Do not look for|Do not put the old convention|used to stand|wrong\s+in both directions|not merely made redundant/i;
+      let from = 0;
+      for (;;) {
+        const at = text.indexOf('Get-Process', from);
+        if (at === -1) break;
+        const window = text.slice(Math.max(0, at - 400), at + 400);
+        assert.match(window, forbids,
+          `${file} mentions Get-Process at offset ${at} without forbidding the check`);
+        from = at + 'Get-Process'.length;
+      }
+    });
+  }
+
+  it('agents/ORCHESTRATOR.md: the orchestrator runs in the same queue as its workers', () => {
+    // The half that is only true for this document: §5 verification and a wave's
+    // workers serialise against each other, so the wall clock of a wave is not
+    // the sum a reader would predict from the cards alone.
+    const text = prose(section('agents/ORCHESTRATOR.md', REVIEW));
+    assert.match(text, /same queue|in that queue/i, 'that its own runs queue with theirs');
+    assert.match(text, /wave/i, 'and where the cost lands');
+  });
+});
+
+// T-0437. T-0428 made a full run take the machine's turn and print what it is
+// waiting for; T-0433 put those lines into the role documents *quoted*, because an
+// agent matches what it meets on screen against what it was told and a paraphrase
+// does not survive that match. The block above holds the quotes to the documents.
+// Nothing held them to the code: reword `holderLine()` or `GAVE_UP_LINES` in
+// tools/test-run.mjs and every test stayed green while three documents described a
+// notice that is no longer printed — one more instance of two copies of one notion
+// drifting apart, which this repository caught five times in a single day.
+//
+// The literals are read out of the source and never carried here as strings of our
+// own: a copy in this file would go stale exactly as a document can, and would then
+// assert that two stale copies agree. Parsed rather than imported, for a harder
+// reason than T-0296's module system: tools/test-run.mjs spawns the suite at the
+// top level and ends in `process.exit()`, so importing it under the runner would
+// start a second suite and take this one down with it.
+//
+// Deliberately NOT compared: the interpolated values — the pid, the seconds, the
+// cwd, the number of runs ahead — the line wrapping (every comparison below is on
+// whitespace-collapsed text), and the sentences of the give-up block that no
+// document quotes. What is compared is what a reader acts on: the two lines by
+// which each notice is recognised on screen, that the wait names the pid it waits
+// for, and that the give-up block says such a failure is to be re-run rather than
+// believed.
+describe('the queue notice the documents quote is the one the run prints (T-0437)', () => {
+  const TEST_RUN = 'tools/test-run.mjs';
+  const prose = (text) => text.replace(/\s+/g, ' ').trim();
+  const WORKER_RULE = /^#### The full suite queues itself/m;
+  const REVIEW = /^### 5\. Review/m;
+
+  const passages = [
+    ['agents/WORKER.md', WORKER_RULE],
+    ['.claude/agents/worker.md', WORKER_RULE],
+    ['agents/ORCHESTRATOR.md', REVIEW],
+  ];
+
+  // `holderLine()` in full, from its `const` to the `;` that ends the arrow body —
+  // there is no other `;` inside it. Everything below is read out of this.
+  function holderSource() {
+    const declaration = /const holderLine = [\s\S]*?;\n/.exec(read(TEST_RUN));
+    assert.ok(declaration, `${TEST_RUN} must keep \`holderLine\` as one \`const\` — it is what this test reads`);
+    return declaration[0];
+  }
+
+  // The waiting notice's first template chunk: the prose before the first
+  // interpolated value. The character class stops at a `${`, so a chunk that begins
+  // interpolating fails here rather than quietly matching a shorter string.
+  function waitingNotice() {
+    const chunk = /const holderLine = [^\n]*\n\s*`([^`$]+)`/.exec(holderSource());
+    assert.ok(
+      chunk,
+      `${TEST_RUN} must open \`holderLine\` with a plain template chunk — that opening prose is what the role documents quote`
+    );
+    const notice = prose(chunk[1]);
+    assert.ok(notice.length > 30, `only ${notice.length} characters were read as the waiting notice out of ${TEST_RUN}`);
+    return notice;
+  }
+
+  // The give-up block, as the lines of its literal array.
+  function gaveUpLines() {
+    const block = /const GAVE_UP_LINES = \[([\s\S]*?)\]/.exec(read(TEST_RUN));
+    assert.ok(block, `${TEST_RUN} must keep \`GAVE_UP_LINES\` as a literal array — it is what this test reads`);
+    const lines = [...block[1].matchAll(/'((?:[^'\\]|\\.)*)'/g)].map((m) => m[1]);
+    assert.ok(lines.length > 1, `only ${lines.length} line(s) were read out of GAVE_UP_LINES in ${TEST_RUN}`);
+    return lines;
+  }
+
+  // What a reader recognises the give-up run by: the block's opening sentence,
+  // which is the only part of it every document carries.
+  const gaveUpMarker = () => gaveUpLines()[0].split('.')[0].trim();
+
+  for (const [file, heading] of passages) {
+    it(`${file}: the waiting notice it quotes is the line the run prints`, () => {
+      const notice = waitingNotice();
+      assert.ok(
+        prose(section(file, heading)).includes(notice),
+        `${file} quotes a waiting notice that ${TEST_RUN} no longer prints — it now prints "${notice}"`
+      );
+    });
+
+    it(`${file}: the give-up line it names is the one the run prints`, () => {
+      const marker = gaveUpMarker();
+      assert.ok(
+        prose(section(file, heading)).includes(marker),
+        `${file} names a give-up line that ${TEST_RUN} no longer prints — it now prints "${marker}"`
+      );
+    });
+  }
+
+  it('every give-up line a document quotes is a line the run still prints', () => {
+    const marker = gaveUpMarker();
+    const printed = prose(gaveUpLines().join('\n'));
+    let checked = 0;
+
+    for (const [file, heading] of passages) {
+      // A fenced block carrying the marker is a copy of what the run prints. Its
+      // first line is the interpolated `gave up after ...s waiting for pid ...`
+      // and cannot be matched literally; every line below it is static, and a
+      // document is held only to the lines it chose to quote.
+      for (const fence of section(file, heading).match(/```\n[\s\S]*?```/g) || []) {
+        if (!fence.includes(marker)) continue;
+        for (const line of fence.split('\n').slice(1, -1)) {
+          if (/^briefboard:/.test(line)) continue;
+          const quoted = prose(line);
+          if (!quoted) continue;
+          checked += 1;
+          assert.ok(
+            printed.includes(quoted),
+            `${file} quotes "${quoted}", and ${TEST_RUN} no longer prints it`
+          );
+        }
+      }
+    }
+
+    // Without this the loop would pass on documents that quote nothing at all,
+    // which is one of the states it exists to catch.
+    assert.ok(checked >= 3, `only ${checked} quoted give-up line(s) were found across the role documents`);
+  });
+
+  // The two claims the documents make about the notices, checked where they are
+  // printed. A reword may say either differently and stay green; a reword that
+  // drops the claim leaves every document above promising something the run no
+  // longer does, which is why the message names them.
+  it('the waiting notice still names the pid it waits for', () => {
+    assert.match(
+      holderSource(),
+      /pid \$\{[^}]*\bpid\b/,
+      `the role documents say the notice names the pid it waits for, and \`holderLine\` in ${TEST_RUN} no longer interpolates one`
+    );
+  });
+
+  it('the give-up block still says such a failure is re-run rather than believed', () => {
+    const printed = prose(gaveUpLines().join('\n'));
+    assert.match(
+      printed,
+      /re-run/i,
+      `the role documents tell an agent to re-run such a failure alone, and ${TEST_RUN} no longer says so`
+    );
+    assert.match(
+      printed,
+      /does not touch/i,
+      `the role documents scope that to a file the branch does not touch, and ${TEST_RUN} no longer says so`
+    );
+  });
+});
+
+// T-0441: the `validate` section of each guide lists what the validator checks,
+// and that list went stale three rules over — labels (T-0279), the dates
+// (T-0170) and the `depends`/`briefs` spelling (T-0392) were all in
+// server/validate.js while the guides still described the validator of before
+// them. The English half of that gap outlived the correction of the other two,
+// which is the state this card was filed for.
+//
+// What is asserted here is only what the CODE can be asked for, which is less
+// than the whole list and deliberately so: the reasons a rule exists are prose
+// and are derivable from nothing, so a test carrying its own copy of them would
+// assert that two copies agree rather than that the document is true. Three
+// things are derivable, and each is a way this list has actually gone wrong:
+// the field names the validator singles out (the labels rule was missing from
+// the English section until this card), the two label caps — numbers the guides
+// quote outright, which would silently lie the day either changes — and the
+// statuses that carry a closing date.
+describe('the guides describe the validator the code implements (T-0441)', () => {
+  const GUIDES = ['doc/guide/guide.en.md', 'doc/guide/guide.ru.md', 'doc/guide/guide.ja.md'];
+  const VALIDATE = 'server/validate.js';
+  // The heading is translated, the subcommand in it is not — which is the only
+  // reason one pattern finds the section in all three files.
+  const HEADING = /^### `validate`/m;
+
+  const { MAX_LABEL_LEN, MAX_LABELS, CLOSED_STATUSES } = require('../server/parser.js');
+
+  // The `- key:` fields validateFile() has a rule of its own about: the raw
+  // status/type check, the labels check, and the two FILTERED_FIELDS entries.
+  // Read out of the source rather than listed here, for T-0296's reason — a copy
+  // goes stale exactly the way the documents did.
+  function checkedFields() {
+    const source = read(VALIDATE);
+    const names = new Set();
+    for (const [, key] of source.matchAll(/key === '([a-z]+)'/g)) names.add(key);
+
+    const filtered = /const FILTERED_FIELDS = \{([\s\S]*?)\n\};/.exec(source);
+    assert.ok(filtered, `${VALIDATE} must keep FILTERED_FIELDS as a literal object — it is what this test reads`);
+    for (const [, key] of filtered[1].matchAll(/^ {2}([a-z]+):/gm)) names.add(key);
+
+    assert.ok(names.size >= 4, `only ${names.size} checked field name(s) were read out of ${VALIDATE}`);
+    return [...names].sort();
+  }
+
+  // The caps are numbers in prose, so each language needs its own frame around
+  // the number — the number on its own would match a coincidence.
+  const CAP_PHRASES = {
+    'doc/guide/guide.en.md': (len, max) => [
+      new RegExp(String.raw`longer than ${len} characters`),
+      new RegExp(String.raw`more than ${max} labels`),
+    ],
+    'doc/guide/guide.ru.md': (len, max) => [
+      new RegExp(String.raw`длиннее ${len} символов`),
+      new RegExp(String.raw`больше чем ${max} меток`),
+    ],
+    'doc/guide/guide.ja.md': (len, max) => [
+      new RegExp(String.raw`${len}文字を超える`),
+      new RegExp(String.raw`${max}個を超えるラベル`),
+    ],
+  };
+
+  for (const file of GUIDES) {
+    it(`${file}: the validate section names every field the validator singles out`, () => {
+      const text = section(file, HEADING);
+      for (const field of checkedFields()) {
+        assert.match(
+          text,
+          new RegExp(String.raw`\`-? ?${field}:?\``),
+          `${VALIDATE} has a rule of its own about \`${field}\`, and the validate section of ${file} never mentions it`
+        );
+      }
+    });
+
+    it(`${file}: the validate section quotes the label caps the code enforces`, () => {
+      const text = section(file, HEADING);
+      for (const cap of CAP_PHRASES[file](MAX_LABEL_LEN, MAX_LABELS)) {
+        assert.match(text, cap, `${file} no longer quotes the label cap server/parser.js enforces`);
+      }
+    });
+
+    it(`${file}: the validate section names the statuses that carry a closing date`, () => {
+      const text = section(file, HEADING);
+      for (const status of CLOSED_STATUSES) {
+        assert.match(
+          text,
+          new RegExp(String.raw`\`${status}\``),
+          `${status} carries a closing date, and the validate section of ${file} never names it`
+        );
+      }
+    });
+  }
+});
+
+// T-0431: what a worker in THIS checkout has to know and the shipped documents
+// cannot say. `agents/*.md` show `briefboard status --all-projects`, which is
+// right for their reader — someone who ran `npm i briefboard` — and wrong here,
+// where the name is on nobody's PATH; every worker dispatched over two days
+// worked that out for itself, and one of them reached for `bin/briefboard.mjs`,
+// which has never existed.
+//
+// So the checkout form is a PATH written in prose, and a path in prose is the
+// thing that goes stale without anyone noticing. It is read back here against
+// package.json and the file system rather than against a second copy of the
+// string. The `agents/*.md` half is asserted too, for the same reason the
+// section states it: a reader who takes the short form for a typo will "fix" a
+// shipped file, and this test then says why it is not one.
+describe('CONTRIBUTING.md carries what this checkout is not (T-0431)', () => {
+  const FILE = 'CONTRIBUTING.md';
+  const HEADING = /^## What this checkout is not/m;
+  const prose = (text) => text.replace(/\s+/g, ' ');
+  const pkg = () => JSON.parse(read('package.json'));
+  const entryPoint = () => {
+    const entry = pkg().bin && pkg().bin.briefboard;
+    assert.ok(entry, 'package.json must bind `briefboard` to a file — that binding is what this section documents');
+    return entry;
+  };
+
+  it('every command it gives runs the file package.json binds `briefboard` to', () => {
+    const entry = entryPoint();
+    // Every one of them, not "the section mentions the right path somewhere":
+    // the first draft of this test matched anywhere in the section and stayed
+    // green while one of the two example commands named `bin/briefboard.mjs`,
+    // the file that has never existed.
+    const named = [...section(FILE, HEADING).matchAll(/\bnode (bin\/[\w.-]+)/g)].map((m) => m[1]);
+    assert.ok(named.length >= 1, `${FILE} must show the command that works in a checkout, and it shows none`);
+    for (const shown of named) {
+      assert.strictEqual(
+        shown,
+        entry,
+        `package.json binds \`briefboard\` to ${entry}, and ${FILE} tells a contributor to run ${shown}`
+      );
+    }
+  });
+
+  it('that file exists, and the one the section says does not, does not', () => {
+    const entry = entryPoint();
+    assert.ok(fs.existsSync(path.join(ROOT, entry)), `package.json binds \`briefboard\` to ${entry}, which is not in the tree`);
+    // The negative half is a claim about the tree, so it is checked against the
+    // tree: adding this file would make the section's "there is no
+    // bin/briefboard.mjs at all" false, and nothing else would notice.
+    assert.ok(
+      !fs.existsSync(path.join(ROOT, 'bin', 'briefboard.mjs')),
+      `${FILE} says bin/briefboard.mjs does not exist, and now it does — say what it is instead`
+    );
+  });
+
+  it('the role documents really do show the other form, and really do ship', () => {
+    const short = 'briefboard status --all-projects';
+    for (const doc of ['agents/WORKER.md', 'agents/ORCHESTRATOR.md']) {
+      assert.ok(
+        read(doc).includes(short),
+        `${FILE} explains why ${doc} shows \`${short}\`, and ${doc} no longer does — the explanation now has no subject`
+      );
+    }
+    assert.ok(
+      (pkg().files || []).includes('agents'),
+      `${FILE} says agents/*.md are wrong to "correct" because they ship, and package.json no longer ships them`
+    );
+  });
+
+  it('the decision not to wrap it in an npm script is the one package.json makes', () => {
+    const entry = entryPoint();
+    const wrappers = Object.entries(pkg().scripts || {}).filter(([, cmd]) => cmd.includes(entry));
+    assert.deepEqual(
+      wrappers.map(([name]) => name),
+      [],
+      `${FILE} records a decision NOT to wrap the board CLI in an npm script — a script that exists while that ` +
+        'paragraph stands is the third spelling the paragraph argues against'
+    );
+    assert.match(prose(section(FILE, HEADING)), /no `npm run` script/, `${FILE} must keep the decision, not just the outcome`);
+  });
+
+  // The second fact is the agent harness's and this repository holds no copy of
+  // it, so there is nothing to read it back against: this is a presence check on
+  // a section that would otherwise be deleted as noise by someone whose tool
+  // does not have the guard. What it holds is the three things that make the
+  // fact actionable — the paths it bites on, what to reach for instead, and the
+  // card that owns it.
+  it('the isolation guard is written down with what to do instead', () => {
+    const text = prose(section(FILE, HEADING));
+    assert.match(text, /doc\/eval\//, 'the paths the guard bites on');
+    assert.match(text, /PowerShell/, 'the tool that has no such guard');
+    assert.match(text, /T-0444/, 'the card that owns it upstream');
+    assert.match(text, /external/, 'and that it is not ours to fix');
+  });
+});
+
+// The two English documents already describe D.15 — that the tab's count and the
+// section's can differ — and T-0524 was the card filed because they did not.
+// D.16 puts the difference on the heading itself, so the same two documents now
+// have to say the heading carries it; a heading no shipped document describes is
+// the T-0524 defect one release later.
+describe('the shipped documents describe the heading that reconciles (T-0542, D.16)', () => {
+  const ENGLISH = ['README.md', 'doc/guide/guide.en.md'];
+
+  for (const file of ENGLISH) {
+    it(`${file}: says the heading carries both numbers where they differ, and one where they agree`, () => {
+      const text = read(file);
+      // The example is what makes it checkable by a reader: the two numbers and
+      // the word that names the gap, in the order the heading draws them.
+      assert.match(text, /NEEDS DECISION 20 · 3 undecided/, 'no example of the heading as it now reads');
+      assert.match(text, /NEEDS DECISION 20`/, 'the case where the second number is absent is not shown');
+      // Whitespace-tolerant: these are wrapped documents, and the phrase falls
+      // across a line break in one of them.
+      assert.match(text, /still\s+need\s+(a person|you)/, 'it does not say what the second number counts');
+      // D.15 is not withdrawn by D.16, and the sentence T-0524 shipped stays.
+      assert.match(text, /already answered/, 'the sentence describing the difference itself is gone');
+    });
+  }
+
+  it('the four translated documents say nothing about it, which is the rule (T-0106)', () => {
+    // Translations are written once per release, not in every task. If one of
+    // them grew this paragraph, this branch broke that rule rather than kept it.
+    for (const file of ['README.ru.md', 'README.ja.md', 'doc/guide/guide.ru.md', 'doc/guide/guide.ja.md']) {
+      assert.ok(
+        !read(file).includes('undecided'),
+        `${file} was translated inside a task, which T-0106 puts in the release step`
+      );
+    }
+  });
+});
+
+// T-0546: §7 gave two conditions for removing a worker's worktree and presented
+// them as the test. They are necessary and not sufficient, and the case that
+// breaks them is the ordinary one: a worker dispatched a minute ago has a branch
+// still pointing at `main`, so it is "fully merged", and has written nothing, so
+// it is "clean". Measured on 2026-09-07, a sweep run under that section removed
+// 28 stale worktrees and attempted a 29th — a live one — and only the `locked`
+// flag refused. The condition that was missing was stated in the section, as
+// prose, a paragraph away from the list a reader uses as a checklist. So what is
+// asserted here is that it is in the LIST, and that the two words the fix turns
+// on survive a later pass for tone.
+describe('the worktree test carries liveness, in the numbered list (T-0546)', () => {
+  const FILE = 'agents/ORCHESTRATOR.md';
+  const HEADING = /^### 7\. Maintenance: worker worktrees/m;
+  const flat = (text) => text.replace(/\s+/g, ' ');
+
+  // The numbered list only: from "1." to the fenced block under it. Asserting
+  // against the whole section would pass on a third condition written anywhere
+  // in it, which is the defect this test exists for.
+  const conditions = () => {
+    const text = section(FILE, HEADING);
+    const start = text.search(/^1\. /m);
+    assert.notStrictEqual(start, -1, `${FILE} §7 must give the conditions as a numbered list`);
+    const rest = text.slice(start);
+    const end = rest.indexOf('```');
+    assert.notStrictEqual(end, -1, `${FILE} §7 must keep the runnable block under the list`);
+    return flat(rest.slice(0, end));
+  };
+
+  it('there is a third condition, and it is about whether anything is working there', () => {
+    const list = conditions();
+    const third = list.search(/(^|\s)3\. /);
+    assert.notStrictEqual(
+      third,
+      -1,
+      `${FILE} §7 is back to two conditions — both of which a worker that has not committed yet satisfies`
+    );
+    const text = list.slice(third);
+    assert.match(text, /locked/, 'the third condition must name the flag that refused the 29th removal');
+    assert.match(
+      text,
+      /tools\/task\.mjs sessions/,
+      'the third condition must name a command the repository has, or it is a thing to remember rather than check'
+    );
+  });
+
+  it('it says the conditions are necessary, and that `locked` is a backstop', () => {
+    // Two words, because the card is about the two ideas they carry: that the
+    // list is necessary rather than sufficient, and that the lock is what
+    // catches the mistake rather than what proves the removal safe. A rewrite
+    // that drops either one puts the section back where it started.
+    const text = flat(section(FILE, HEADING));
+    assert.match(text, /necessary/, '§7 must say the conditions are necessary — the conflation with sufficient is the defect');
+    assert.match(text, /backstop/, '§7 must keep `locked` a backstop rather than the test');
+  });
+});
+
+// T-0546: three shipped documents now tell a reader that a project installed by
+// `briefboard init` has the `briefboard` name and no `bin/` directory, which is
+// why the checkout spelling is not simply the better one. That is a claim about
+// COPY_ENTRIES, so it is read back against COPY_ENTRIES: adding `bin` to it, or
+// renaming any of the directories, makes three documents false at once and
+// nothing else in the suite would notice.
+describe('what `init` copies is what the documents say it copies (T-0546)', () => {
+  const DOCS = ['agents/ORCHESTRATOR.md', 'agents/WORKER.md', 'doc/guide/guide.en.md'];
+  const flat = (text) => text.replace(/\s+/g, ' ');
+
+  // Read as text, not imported: bin/briefboard-init.mjs is a CLI with a shebang
+  // and importing it runs it.
+  const copied = () => {
+    const src = read('bin/briefboard-init.mjs');
+    const line = /const COPY_ENTRIES = \[([^\]]*)\]/.exec(src);
+    assert.ok(line, 'bin/briefboard-init.mjs must declare COPY_ENTRIES — the documents describe it');
+    return [...line[1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
+  };
+
+  it('`init` still does not copy bin/, which is what makes the short form the installed reader\'s', () => {
+    assert.ok(
+      !copied().includes('bin'),
+      'COPY_ENTRIES now copies bin/, so an installed project has both spellings and ' +
+        `${DOCS.join(', ')} say it has one`
+    );
+  });
+
+  for (const file of DOCS) {
+    it(`${file}: the directories it lists are the ones COPY_ENTRIES names`, () => {
+      const named = /`init` copies (.+?),? and not that one/.exec(flat(read(file)));
+      assert.ok(named, `${file} must say what \`init\` copies, and no longer does`);
+      const shown = [...named[1].matchAll(/`([^`]+)`/g)].map((m) => m[1].replace(/\/$/, ''));
+      // The two merged files are left out of the sentence on purpose: it is
+      // about directories, and AGENTS.md / CLAUDE.md are merged rather than
+      // copied whole.
+      assert.deepEqual(
+        shown,
+        copied().filter((entry) => !entry.endsWith('.md')),
+        `${file} lists directories \`init\` no longer copies, or misses one it does`
+      );
+    });
+  }
 });

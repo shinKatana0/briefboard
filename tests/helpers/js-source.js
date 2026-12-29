@@ -11,11 +11,15 @@
 // from a regex literal needs a scanner, so here is a small one over exactly
 // those four forms — enough for the sources in tests/, and no parser to install.
 //
-// Known limit: a template literal is taken whole, so a backtick nested inside
-// its `${...}` would end it early. Its body is never emptied for the same
-// reason — `${await fetch(url)}` is a call, not prose.
+// A template literal is two things at once, and T-0533 is what reading it as
+// one cost. Between its holes it is string CONTENT: the browser snippets in
+// tests/attention-browser.test.js are written that way, and a `//` line in one
+// of them is prose the enclosing file never runs as code — taken whole, its
+// `fetch()` read as a call and turned `main` red for a file that makes no
+// request at all. Inside `${...}` it is CODE: `${await fetch(url)}` is a real
+// call, and emptying the literal wholesale to fix the first case would hide it.
+// So the two halves are separated and each is treated as what it is.
 
-const QUOTES = new Set(["'", '"', '`']);
 // After one of these a `/` is division; anywhere else it opens a regex literal.
 // This is what keeps the apostrophes in /'[^']*'/ from being read as a string.
 const AFTER_VALUE = /[\w$)\]]/;
@@ -54,14 +58,45 @@ function endOfRegex(text, start) {
 }
 
 /**
- * The source with every comment removed. With `{ emptyStrings: true }` the body
- * of a '…' or "…" literal goes too, so a pattern quoted inside a message counts
- * as a mention rather than a use. Offsets are not preserved; line breaks are.
+ * One template literal, from its opening backtick. The text between its holes
+ * is a string — blanked to spaces under `emptyStrings`, which keeps the line
+ * breaks and the offsets of everything after it — and each `${...}` is handed
+ * back to the scanner as the code it is. Reading the holes is also what lets a
+ * template nest: a backtick inside `${...}` used to end the outer literal early.
  */
-function stripProse(text, { emptyStrings = false } = {}) {
+function template(text, start, opts) {
+  const blank = (part) => (opts.emptyStrings ? part.replace(/[^\n]/g, ' ') : part);
+  let out = '`';
+  let chunk = start + 1;
+  let i = start + 1;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '\\') {
+      i += 2;
+    } else if (ch === '`') {
+      return { out: `${out}${blank(text.slice(chunk, i))}\``, end: i + 1 };
+    } else if (ch === '$' && text[i + 1] === '{') {
+      const hole = scan(text, i + 2, opts, true);
+      out += `${blank(text.slice(chunk, i))}\${${hole.out}}`;
+      i = hole.end + 1;
+      chunk = i;
+    } else {
+      i++;
+    }
+  }
+  return { out: out + blank(text.slice(chunk, i)), end: text.length };
+}
+
+/**
+ * The scanner itself. With `untilBrace` it stops at the `}` that closes a
+ * template's hole instead of at the end of the text, so a hole is read by the
+ * same code that reads a whole file — braces, strings, regexes and all.
+ */
+function scan(text, start, opts, untilBrace = false) {
   let out = '';
   let prev = '';
-  let i = 0;
+  let depth = 0;
+  let i = start;
   while (i < text.length) {
     const ch = text[i];
     const two = text.slice(i, i + 2);
@@ -72,9 +107,14 @@ function stripProse(text, { emptyStrings = false } = {}) {
       const end = text.indexOf('*/', i + 2);
       out += text.slice(i, end === -1 ? text.length : end + 2).replace(/[^\n]/g, ' ');
       i = end === -1 ? text.length : end + 2;
-    } else if (QUOTES.has(ch)) {
+    } else if (ch === '`') {
+      const literal = template(text, i, opts);
+      out += literal.out;
+      i = literal.end;
+      prev = ')';
+    } else if (ch === "'" || ch === '"') {
       const end = endOfString(text, i);
-      out += emptyStrings && ch !== '`' ? ch + ch : text.slice(i, end);
+      out += opts.emptyStrings ? ch + ch : text.slice(i, end);
       i = end;
       prev = ')';
     } else if (ch === '/' && !AFTER_VALUE.test(prev)) {
@@ -83,12 +123,29 @@ function stripProse(text, { emptyStrings = false } = {}) {
       i = end;
       prev = ')';
     } else {
+      if (untilBrace && ch === '{') depth++;
+      else if (untilBrace && ch === '}') {
+        if (depth === 0) return { out, end: i };
+        depth--;
+      }
       out += ch;
       if (!/\s/.test(ch)) prev = ch;
       i++;
     }
   }
-  return out;
+  return { out, end: text.length };
+}
+
+/**
+ * The source with every comment removed — including one written inside a
+ * template literal, where it is prose the enclosing file never runs. With
+ * `{ emptyStrings: true }` the body of a '…', "…" or `…` literal goes too, so a
+ * pattern quoted inside a message counts as a mention rather than a use; what a
+ * template's `${...}` holds is code and stays either way. Offsets are not
+ * preserved; line breaks are.
+ */
+function stripProse(text, { emptyStrings = false } = {}) {
+  return scan(text, 0, { emptyStrings }).out;
 }
 
 module.exports = { stripProse };

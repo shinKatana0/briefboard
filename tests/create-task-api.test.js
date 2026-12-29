@@ -20,6 +20,7 @@ const { readJson, answerOf } = require('./helpers/response.js');
 const { startBoard } = require('./helpers/board.js');
 const { parseBacklog, MAX_LABEL_LEN, MAX_LABELS } = require('../server/parser.js');
 const { tempDir } = require('./helpers/tmp.js');
+const { removeOrReport } = require('./helpers/rm.js');
 
 const CLI_PATH = path.join(__dirname, '..', 'tools', 'task.mjs');
 
@@ -67,7 +68,7 @@ async function setup(backlog, env) {
 
 afterEach(async () => {
   while (activeServers.length) await activeServers.pop().stop();
-  while (activeRoots.length) fs.rmSync(activeRoots.pop(), { recursive: true, force: true });
+  while (activeRoots.length) removeOrReport(activeRoots.pop());
 });
 
 /** POST a JSON body (or a raw string, when `raw` is true) to /api/task. */
@@ -568,10 +569,28 @@ describe('writing endpoints under a held backlog lock', () => {
     '',
   ].join('\n');
 
-  // A lock file nobody will release, kept fresh so it is never taken for a stale
-  // one (the server steals locks older than 10s).
+  // A lock file nobody will release. Just writing it once is not enough to
+  // keep it "never taken for a stale one" for the whole loop below, three
+  // awaited requests deep — see keepFresh, called once for the loop's whole
+  // span (T-0500).
   function holdLock(root) {
     fs.writeFileSync(backlogPath(root) + '.lock', `999999 ${Date.now()}\n`);
+  }
+
+  // The server steals a lock whose file is older than LOCK_STALE_MS (10 s), and
+  // three awaited requests on a loaded machine (a full suite runs about twenty
+  // files at once, T-0271) are not guaranteed to finish well under that — so
+  // this keeps the lock's mtime touched for as long as the loop below holds it.
+  function keepFresh(lockPath) {
+    const timer = setInterval(() => {
+      const now = new Date();
+      try {
+        fs.utimesSync(lockPath, now, now);
+      } catch {
+        /* released or stolen: whatever the reader answered is already decided */
+      }
+    }, 1000);
+    return () => clearInterval(timer);
   }
 
   const WRITES = [
@@ -584,13 +603,18 @@ describe('writing endpoints under a held backlog lock', () => {
     // A budget short enough that the request answers immediately: what is under
     // test is the answer to a lost race, not how long we are willing to wait.
     const { root, server } = await setup(ONE_TASK, { BRIEFBOARD_LOCK_TIMEOUT_MS: '50' });
-    for (const [name, send] of WRITES) {
-      holdLock(root);
-      const res = await send(server);
-      const data = await readJson(res);
-      assert.strictEqual(res.status, 503, `${name} must answer 503, not a server error`);
-      assert.strictEqual(res.headers.get('retry-after'), '1', `${name} must send Retry-After`);
-      assert.match(data.error, /busy/, `${name} must say what is wrong`);
+    holdLock(root);
+    const stopTouch = keepFresh(backlogPath(root) + '.lock');
+    try {
+      for (const [name, send] of WRITES) {
+        const res = await send(server);
+        const data = await readJson(res);
+        assert.strictEqual(res.status, 503, `${name} must answer 503, not a server error`);
+        assert.strictEqual(res.headers.get('retry-after'), '1', `${name} must send Retry-After`);
+        assert.match(data.error, /busy/, `${name} must say what is wrong`);
+      }
+    } finally {
+      stopTouch();
     }
     const tasks = readTasks(root);
     assert.strictEqual(tasks.length, 1, 'no task created while the lock was held');
@@ -608,9 +632,17 @@ describe('writing endpoints under a held backlog lock', () => {
       const data = await readJson(res);
       assert.strictEqual(res.status, 500, `${name} must not turn a real failure into 503`);
       assert.strictEqual(res.headers.get('retry-after'), null, `${name} must not invite a retry`);
-      assert.ok(data.error, `${name} must report something`);
+      assert.strictEqual(res.headers.get('cache-control'), null, `${name} must keep its response headers`);
+      assert.deepStrictEqual(data, {
+        error: 'the board hit an unexpected error while handling this request; the server log says what it was',
+      }, `${name} must report a sentence without the internal error`);
     }
     assert.ok(!fs.existsSync(backlogPath(root) + '.lock'), 'the lock is released after the failure');
+    await server.stop();
+    await server.drained();
+    const { stderr } = server.out();
+    assert.strictEqual((stderr.match(/Error: EISDIR:/g) || []).length, WRITES.length, stderr);
+    assert.strictEqual((stderr.match(/^\s+at [^\r\n]*readFileSync\b/gm) || []).length, WRITES.length, stderr);
   });
 
   it('the lock timeout does not mask an ordinary 404/400', async () => {

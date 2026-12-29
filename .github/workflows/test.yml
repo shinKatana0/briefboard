@@ -8,10 +8,144 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    # Both dimensions, or the checks list shows two jobs called `node 24` and a
+    # reader cannot tell which platform went red (T-0482).
+    name: node ${{ matrix.node-version }} on ${{ matrix.os }}
+    strategy:
+      # One red version must not cancel the others. The point of a matrix is to
+      # say WHICH versions pass, and fail-fast turns that answer into "at least
+      # one didn't" (T-0336).
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        # Before T-0336 this workflow pinned '22' and nothing else, and that
+        # single pin is how a red tree passed a green local suite: node applies
+        # `--test-timeout` to the per-FILE test on 22 and does NOT on 24, so the
+        # maintainer's box cannot see a file that has outgrown the limit
+        # (T-0335). Measured with a 3s file under `--test-timeout=2000`:
+        # v21.7.3 and v22 cancel it, exit 1; v24.18.0 reports pass 3, exit 0.
+        # So 22 and 24 disagree about what a green run means, and a release has
+        # to be verified on both.
+        #
+        # 22 is also the FLOOR OF THE SUITE, measured rather than assumed. On
+        # Linux, `tests/test-run.test.js` is 35 pass on both 22 and 24 and
+        # 8 fail / 27 pass on 21 — no timeouts and no cancellations, so it is
+        # the node version and not the machine. Five of those eight are the
+        # per-file table T-0335 added.
+        #
+        # `engines.node` says `>=21` and stays there: that is a promise about
+        # USING briefboard, and the product's own tests pass on 21 (113 pass,
+        # 0 fail on Linux for the CLI and two server suites). What cannot run on
+        # 21 is this repository's test tooling, which the published package does
+        # not carry. So THIS matrix cannot verify the 21 floor `engines` claims
+        # — the suite would go red for a reason a user never meets — and the
+        # `engines-floor` job below is what verifies it instead (T-0339).
+        node-version: ['22', '24']
+        # Windows is the maintainer's platform and the one every timing number
+        # in this repository was measured on, and until T-0482 no runner ever
+        # saw it. It is not a symmetry argument: the two platforms disagree
+        # about what is even reproducible. T-0480 failed deterministically on
+        # Linux and was a load-dependent race on Windows — the full suite at
+        # 2f5cb27 was 0 fail on Windows 11 / node 24 and 1 fail on Linux — and
+        # the reverse asymmetry is just as available, since the suite is
+        # `spawnSync`-bound and a Windows spawn costs what a Linux one does not
+        # (706.0s here against 169s on CI Linux, 4.2x). A defect only a slow
+        # spawn exposes had no runner that could see it.
+        #
+        # One entry, added through `include` rather than by crossing `os` with
+        # `node-version`: crossing gives four jobs, and the fourth —
+        # windows × 22 — buys nothing. What 22 verifies is the per-FILE
+        # `--test-timeout` that node 24 does not apply (T-0335), and that is a
+        # property of the node version, which Linux already runs both of.
+        #
+        # No `timeout-minutes` here and no other number: nobody has ever run
+        # this suite on a GitHub Windows runner, so a budget written today would
+        # bound a population that has never been measured. GitHub's default job
+        # timeout is the guard until a real run produces a figure.
+        include:
+          - os: windows-latest
+            node-version: '24'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: '22' # project requires Node >= 21
+          node-version: ${{ matrix.node-version }}
       - run: npm test
+
+  # The floor `engines.node` advertises, checked by something that floor can
+  # actually pass. Until T-0339 nothing checked it at all: every job above runs
+  # `npm test`, whose own floor is 22 (T-0338), so a `21` entry in that matrix
+  # would be permanently red for a reason no user of the package ever meets.
+  #
+  # What runs here is the PRODUCT as a user receives it — the packed tarball
+  # installed into an empty project, then `briefboard init`, `tools/task.mjs`
+  # and the board answering a request. No `tests/`, no `tools/test-run.mjs`;
+  # neither is in the tarball.
+  #
+  # The version is READ OUT OF `engines.node` and never written here. That is
+  # what makes this a check and not a second declaration: lowering the floor
+  # moves this job onto the version the package now claims, and the job then has
+  # to pass THERE. Measured 2026-08-24 in Docker, the same steps both ways:
+  #
+  #   engines `>=21`  ->  version=21, node v21.7.3  ->  exit 0
+  #   engines `>=14`  ->  version=14, node v14.21.3 ->  exit 1,
+  #                       SyntaxError: Unexpected token '||=' (tools/task.mjs)
+  #
+  # It is deliberately NOT a second full matrix: one job, one runtime, a few
+  # seconds of product surface.
+  engines-floor:
+    runs-on: ubuntu-latest
+    name: engines floor (the product on the version the package promises)
+    steps:
+      - uses: actions/checkout@v4
+      # Runs on the runner's preinstalled node, before setup-node picks one:
+      # reading package.json needs no particular version, and asking for the
+      # floor before we have it would be circular.
+      - id: floor
+        run: |
+          set -euo pipefail
+          # Read into a variable rather than piping into $GITHUB_OUTPUT. Piped,
+          # the step took `tee`'s status and answered exit 0 for an
+          # `engines.node` with no version in it at all — measured on `">=lts"`:
+          # the error printed and the job went green. A check that exits 0 when
+          # it could not see is the failure this whole job exists to prevent.
+          version="$(node -e 'const range = require("./package.json").engines.node;
+          const floor = /(\d+(?:\.\d+)*)/.exec(range);
+          if (!floor) { console.error("engines.node is " + JSON.stringify(range) + " and names no version to check"); process.exit(1); }
+          console.log(floor[1]);')"
+          echo "engines.node floor: $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.floor.outputs.version }}
+      - run: node --version
+      - name: the shipped tarball, installed and driven on that version
+        run: |
+          set -euo pipefail
+          npm pack
+          tgz="$PWD/$(ls briefboard-*.tgz | head -1)"
+          project="$(mktemp -d)"
+          cd "$project"
+          npm init -y > /dev/null
+          npm install "$tgz"
+          bb="./node_modules/.bin/briefboard"
+          "$bb" --version
+          "$bb" init
+          node tools/task.mjs add --type feature --priority Major \
+            --title "engines floor smoke" --desc "Created by the engines-floor job."
+          node tools/task.mjs show T-0001
+          node tools/task.mjs list
+          node tools/task.mjs validate
+          "$bb" serve --port 4571 > board.log 2>&1 &
+          board=$!
+          trap 'kill "$board" 2>/dev/null || true' EXIT
+          # The board is spawned, so the wait is bounded and the failure is the
+          # curl exit code, never a hang: --fail turns a 4xx/5xx into non-zero,
+          # and --retry-all-errors covers the seconds before it is listening.
+          curl --silent --show-error --fail --retry 30 --retry-delay 1 --retry-all-errors \
+            http://127.0.0.1:4571/api/board > board.json
+          # The board served the task the CLI wrote: a 200 alone would pass with
+          # an empty board behind it.
+          grep -q "engines floor smoke" board.json
+          echo "engines floor smoke: OK on $(node --version)"

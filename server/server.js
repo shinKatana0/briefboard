@@ -11,6 +11,22 @@
  *   /api/board   → parsed tasks JSON
  *   /api/brief/T-0007-01 → brief file content
  *   /api/task    (POST) → create a task in status backlog (the board's "+" button)
+ *   /api/item    (POST) → accept one external item against the contract in
+ *                         server/item-schema.v1.json (T-0485). Loopback callers
+ *                         only. Writes doc/items.md; creates no task and moves
+ *                         no task's status
+ *   /api/item    (GET)  → every stored item, as readItems() reads them —
+ *                         evidence class already derived, revisions marked
+ *                         current/superseded (T-0489). Loopback callers only.
+ *                         Read-only: this is the only route by which the board's
+ *                         presentation reaches doc/items.md, and it writes nothing
+ *   /api/decision (POST) → record one durable human decision through
+ *                         appendDecision() (T-0509). Loopback callers only. The
+ *                         actor is given and never inferred; writes
+ *                         doc/decisions.md and never doc/backlog.md, so this is
+ *                         no second route to a lifecycle transition
+ *   /api/decision (GET)  → every stored decision, as readDecisions() reads them.
+ *                         Loopback callers only, read-only
  *   /api/task/T-0007/cancel (POST) → narrow backlog|open -> cancelled transition
  *   /api/task/T-0007/open   (POST) → narrow backlog -> open transition,
  *                                    optionally starting a briefing session
@@ -35,7 +51,9 @@
  *   /api/task/T-0007/review (POST) → starts the review session on a task that is
  *                                    ALREADY in review; changes no status
  *   /api/task/T-0007/done   (POST) → narrow review -> done transition, refused
- *                                    while the task's branch is not merged
+ *                                    while the task's branch is not merged and
+ *                                    while the merge check could not be made at
+ *                                    all; the answer says what it rested on
  *   /api/task/T-0007/remove-worktree (POST) → removes that task's worktree under
  *                                    the rules of T-0099; writes no backlog
  *   /api/git/T-0007         → what git says about that task: branch, merged,
@@ -61,7 +79,11 @@ const {
   addTask,
   blockingDependencies,
   awaitsAnswer,
-  countReviewVerdicts,
+  reworkRound,
+  parseReviewRecords,
+  reviewCoverage,
+  recordReviewExit,
+  restoreReviewExit,
   appendDescriptionSection,
   archivePathFor,
   readArchivedTasks,
@@ -73,16 +95,21 @@ const {
   TASK_TYPES,
   checkLabels,
   LOCK_TIMEOUT_CODE,
+  STORE_READ_REASONS,
 } = require('./parser');
 const { createSessionRunner, resolveReviewCommand } = require('./sessions');
-const { createGitOps, BRANCH_PREFIX } = require('./git');
+const { createGitOps, BRANCH_PREFIX, WORKTREE_DIR_PARTS } = require('./git');
+const { mergeCheck } = require('./closing');
 const {
   createWatchdog,
   parseInterval: parseWatchdogInterval,
   INTERVAL_ENV: WATCHDOG_INTERVAL_ENV,
 } = require('./watchdog');
-const { writeBoardTrace, removeBoardTrace, sweepBoardTraces } = require('./trace');
+const { briefboardHome, writeBoardTrace, removeBoardTrace, sweepBoardTraces } = require('./trace');
 const { isLoopbackAddress, isLoopbackHost, isLoopbackRemote } = require('./loopback');
+const { acceptItem, itemBodyRefusal, readItems } = require('./items');
+const { appendDecision, buildDecisionRecord, readDecisions } = require('./decisions');
+const { contentSecurityPolicy } = require('./csp');
 const {
   DEFAULT_PORT,
   parsePort,
@@ -90,6 +117,16 @@ const {
   listenWithFallback,
   loopbackShadowMessage,
 } = require('./listen');
+const { readModelSettings, createModelClient } = require('./model');
+const { extractCriteria } = require('./acceptance-review');
+const { createStorageInventory } = require('./storage-inventory');
+const { createStorageHistory, thresholds: storageThresholds } = require('./storage-history');
+const { createStoragePolicy, createStorageAdmission, scopeKey: storageScopeKey, MIB } = require('./storage-policy');
+const { createStorageCleanup, validDays: validCleanupDays, TOKEN: CLEANUP_TOKEN } = require('./storage-cleanup');
+const { INSIGHTS_ROUTES, insightsResponse } = require('./insights-api');
+const { observeTaskFact } = require('./insights');
+const { windowsCleanupAuthority, inspectWindowsCleanupAuthority } = require('./windows-cleanup-authority');
+
 
 const ROOT = path.resolve(__dirname, '..');
 // AGENTBOARD_ROOT lets a single installation serve any project:
@@ -117,8 +154,54 @@ try {
 // Bind to loopback by default so the board and its writing endpoints (create a
 // task, cancel it, move it to open, start it, answer its session) are not
 // exposed to the LAN without authentication. A public bind is opt-in only, via
-// HOST / AGENTBOARD_HOST.
-const HOST = process.env.HOST || process.env.AGENTBOARD_HOST || '127.0.0.1';
+// AGENTBOARD_HOST.
+const HOST = process.env.AGENTBOARD_HOST || '127.0.0.1';
+const storage = createStorageInventory({ boardProject: PROJECT, rootsConfig: process.env.BRIEFBOARD_STORAGE_ROOTS,
+  limitsForScan: () => {
+    const { entries, files, directories, timeMs, largest } = storagePolicy.effective();
+    return { entries, files, directories, timeMs, largest };
+  },
+  onObservation: value => storageHistory.observe(value) });
+const storageHistory = createStorageHistory({ home: briefboardHome(), boardProject: PROJECT,
+  config: process.env.BRIEFBOARD_STORAGE_ALERTS, conflicts: storage.inConfiguredRoot });
+const storagePolicy = createStoragePolicy({ home: briefboardHome(), boardProject: PROJECT, scopes: storage.policyScopes,
+  profiles: () => sessionRunner.profiles, conflicts: storage.inConfiguredRoot,
+  thresholds: storageThresholds(process.env.BRIEFBOARD_STORAGE_ALERTS),
+  verifyScopes: storage.checkConfiguredRoots, windowsAuthority: inspectWindowsCleanupAuthority });
+const storageAdmission = createStorageAdmission({ policy: storagePolicy, projectBudget: storage.projectUsage,
+  observe: id => storage.observeWorkVolume(path.join(PROJECT, ...WORKTREE_DIR_PARTS, id)) });
+const cleanupLabels = (process.env.BRIEFBOARD_CLEANUP_PREVIEW_LABELS || '').slice(0, 1024)
+  .split(',').map(label => label.trim()).filter(Boolean).slice(0, 12);
+const storageCleanup = createStorageCleanup({
+  project: PROJECT,
+  home: briefboardHome(),
+  enabled: process.env.BRIEFBOARD_MANAGED_DISPOSABLE === '1',
+  local: isLoopbackHost(HOST),
+  previewLabels: cleanupLabels,
+  projectRoots: storage.configuredRoots(),
+  checkConfiguredRoots: storage.checkConfiguredRoots,
+  getWindowsAuthority: windowsCleanupAuthority,
+});
+const CLEANUP_ROUTES = new Set(['/api/storage/cleanup/preview', '/api/storage/cleanup/run', '/api/storage/cleanup/policy']);
+const STORAGE_POLICY_ROUTES = new Set(['/api/storage/settings', '/api/storage/settings/preview',
+  '/api/storage/settings/save', '/api/storage/settings/reset', '/api/storage/override']);
+// A bare HOST decided the bind here too, and no longer does (T-0395).
+// AGENTBOARD_HOST is briefboard's own name and is opt-in by construction; HOST
+// is not — tcsh and csh set it per shell, and CI images and toolchain wrappers
+// set it as well. So it arrives set by someone who never chose it for this
+// program, and moving the board off loopback is the same move that short-circuits
+// hostAllowed() to true for every request, leaving sameOrigin() — which passes
+// for any client sending no Origin and no Referer — alone in front of the
+// writing endpoints.
+//
+// Held rather than acted on, and reported once on the way up: a deliberate user
+// must not be broken in silence. Only a value that WOULD have changed the bind
+// is worth a line — a loopback HOST bound where the default binds anyway, and
+// saying so would put a notice on every csh user's terminal for nothing.
+const HOST_IGNORED =
+  !process.env.AGENTBOARD_HOST && process.env.HOST && !isLoopbackHost(process.env.HOST)
+    ? process.env.HOST
+    : '';
 // The names this board answers to on top of its own loopback address, for a
 // reverse proxy that forwards the browser's Host instead of rewriting it to the
 // upstream (nginx rewrites by default; `proxy_set_header Host $host` does not).
@@ -174,6 +257,13 @@ const MAX_DESCRIPTION_LEN = 4000;
 const review = resolveReviewCommand(process.env);
 const sessionRunner = createSessionRunner({
   project: PROJECT,
+  managedOrdinaryLogs: storageCleanup,
+  admitWorker: storageAdmission.check,
+  ordinaryPolicy: async () => {
+    await storagePolicy.reload();
+    const { segmentMiB, runMiB, successfulDays } = storagePolicy.effective();
+    return { segmentBytes: segmentMiB * MIB, segmentCount: runMiB / segmentMiB, retainDays: successfulDays };
+  },
   command: process.env.BRIEFBOARD_SESSION_CMD,
   workerCommand: process.env.BRIEFBOARD_WORKER_CMD,
   // The review session (T-0122). Unset = the board offers no such action at all,
@@ -201,6 +291,7 @@ const sessionRunner = createSessionRunner({
   // Whether those matches are added up or the last one is the total (T-0116):
   // the two logs are indistinguishable, so only the user can say which it is.
   tokensMode: process.env.BRIEFBOARD_TOKENS_MODE,
+  insightsAttribution: process.env.BRIEFBOARD_INSIGHTS_ATTRIBUTION,
   loopback: isLoopbackHost(HOST),
   onChange: () => {
     broadcastSessions();
@@ -230,6 +321,19 @@ const watchdog = createWatchdog({
   intervalMs: parseWatchdogInterval(process.env[WATCHDOG_INTERVAL_ENV]),
 });
 
+// The model client (T-0347). Read here with everything else the board takes from
+// its environment, and read once: no request can supply, extend or override it,
+// exactly as with the session commands above.
+//
+// Unset is the normal case and means the feature does not exist — no client
+// worth calling, no probe, and not a line in the banner. A half-configuration is
+// the only case that says anything, because setting one of the two variables and
+// not the other is a mistake that would otherwise stay silent until the first
+// call.
+const modelSettings = readModelSettings(process.env);
+for (const warning of modelSettings.warnings) console.warn(`WARNING: ${warning}`);
+const model = createModelClient(modelSettings);
+
 // The board as the watchdog needs it: a status per task, and the sessions this
 // board has records for. The tasks come out of the cache /api/board is served
 // from, so a scan re-reads the backlog only when it has actually changed; they
@@ -246,18 +350,28 @@ function watchdogSnapshot() {
   return { tasks, sessions: sessionRunner.list() };
 }
 
+// Answers `{ session, elsewhere }`, where `session` is
 // 'started' | 'disabled' | 'already-running' | 'limit' | 'error' |
 // 'unknown-profile' (T-0108), plus the refusals of an isolated session:
 // 'no-git' | 'not-a-repo' | 'worktree-failed' (T-0091), 'setup-failed' |
 // 'setup-timeout' (T-0150).
+//
+// `elsewhere` is only ever true beside 'already-running', and it says WHOSE
+// session refused the dispatch: another live board's, rather than one of this
+// board's own (T-0390). It travels beside the reason rather than as one, because
+// what the caller reports is the same fact in both cases — a session is already
+// running on this task — and only what the caller UNDOES differs. A second
+// refusal class invented for that would make every reader of PROTOCOL §3.6 and
+// of BOARD_EXITS learn a distinction that is none of their business.
 async function startSessionFor(id, options) {
   try {
     const result = await sessionRunner.startSession(id, options);
-    return result.started ? 'started' : result.reason;
+    if (result.started) return { session: 'started', elsewhere: false };
+    return { session: result.reason, elsewhere: result.elsewhere === true };
   } catch (e) {
     // Last net: a session failure must never turn a completed transition into a 500.
     console.error(`session ${id}: unexpected failure: ${e.message}`);
-    return 'error';
+    return { session: 'error', elsewhere: false };
   }
 }
 
@@ -311,19 +425,366 @@ function broadcastShutdown() {
 
 // fs.watch fires bursts of events; debounce a single broadcast across all
 // watchers so DOC_DIR and BRIEF_DIR events collapse into one SSE 'changed'.
+const BROADCAST_DEBOUNCE_MS = 150;
+
+// The ceiling on that coalescing, and the reason there has to be one.
+//
+// Written as a plain trailing debounce this was not a smoothing constant but a
+// cliff: every event re-armed it, so while events kept arriving closer together
+// than 150 ms, broadcast() was never called AT ALL. Above ~6.7 events/s the SSE
+// channel went silent for as long as the source lasted, while /api/board went on
+// answering 200 — a board that has stopped telling anyone anything and reports
+// nothing wrong (T-0461, measured under a broken watcher at 58319 events/s and
+// 0 frames in 5 s).
+//
+// Whether an ORDINARY source reaches that rate is platform-specific, and the
+// answer is yes, by three orders of magnitude, on the platform where it matters.
+// Measured 2026-08-27 in a node:20 container on ext4, each operation run from a
+// separate process so the board's loop was free (Windows numbers beside them,
+// where ReadDirectoryChangesW coalesces and inotify does not):
+//
+//   400 files written as fast as the fs takes them  800 events, 3180/s, over 251 ms
+//                                       (Windows:     2 events, over 323 ms)
+//   git checkout dropping 350 briefs                352 events, 8781/s, over  40 ms
+//   archive rotation, 350 briefs renamed out        350 events, 4149/s, over  84 ms
+//
+// So on Linux every one of these re-arms the debounce hundreds of times without
+// firing. What saved the board was never the rate — it was that these operations
+// END: the run is 40-251 ms long, and 150 ms later the frame goes out. Nothing
+// in the code bounded the outage; what bounded it was the accident that the
+// sources measured are short.
+//
+// Hence the population this constant bounds, which is NOT the storm that
+// T-0454 removed at its source: it is the DURATION of an ordinary above-rate
+// burst in doc/ and doc/brief/ on Linux — 40 ms, 84 ms, 251 ms above. 1000 ms is
+// ~4x the longest of them, so every operation this project produces still
+// collapses into exactly one frame, unchanged; only a source that outlasts a
+// second, which none of them does, gets a frame forced out at all.
+//
+// Its limit, stated rather than implied: the margin is measured on this
+// project's 350 briefs. Those rates put a full second of continuous events at
+// roughly 3000-9000 files touched in one operation, so a project an order of
+// magnitude larger would see a big checkout split into two frames. That costs
+// one extra board read; the alternative it replaces costs every frame from then
+// on.
+//
+// The push half is all this fixes. Under a sustained source the polling half
+// does not go silent, it goes uncached: briefEpoch moves per event, so the
+// board's ETag changes per event and every conditional GET is answered 200 with
+// a full body instead of 304. Correct, and the expensive way round — which is
+// why the fix belongs here and not there.
+const BROADCAST_MAX_DELAY_MS = 1000;
+
 let timer = null;
+let runStartedAt = 0;
 function scheduleBroadcast() {
-  clearTimeout(timer);
-  timer = setTimeout(broadcast, 150);
+  const now = performance.now();
+  if (timer === null) runStartedAt = now;
+  else clearTimeout(timer);
+  const deadline = runStartedAt + BROADCAST_MAX_DELAY_MS - now;
+  timer = setTimeout(fireBroadcast, Math.max(0, Math.min(BROADCAST_DEBOUNCE_MS, deadline)));
 }
 
-function watchDir(dir, onChange) {
-  try {
-    return fs.watch(dir, { persistent: true }, onChange);
-  } catch (e) {
-    console.error(`watch failed for ${dir}: ${e.message}`);
-    return null;
+function fireBroadcast() {
+  // Cleared before broadcasting, so the next event opens a new run and gets the
+  // full debounce again rather than inheriting a deadline already spent.
+  timer = null;
+  broadcast();
+}
+
+// What a watcher failing actually looks like, measured rather than assumed
+// (2026-08-27, Windows 11, node v24.18.0, one second of observation each):
+//
+//   fs.rm of the watched directory       55475 events, no 'error' ever
+//   the same, then mkdir straight back   63845 events, no 'error' ever, and
+//                                        fs.existsSync(dir) true throughout
+//   fs.rename of the watched directory   nothing, ever again, and no 'error'
+//
+// So the 'error' event this code used to hang its only handler on never
+// arrives here. What arrives is a storm at ~60000 events a second, and from
+// its second event the `filename` is the ABSOLUTE path of the watched
+// directory itself — the handle reporting the directory rather than an entry
+// in it. Ordinary events never look like that: 400 file writes, renames,
+// deletes and a subdirectory creation produced relative names and nothing
+// else.
+//
+// Both readings earn their place, and that is measured rather than argued:
+// each was removed in turn and each removal broke a different test in
+// tests/watcher-supervision.test.js — without the absolute name the doc/ case
+// is never noticed, without the existence check the doc/brief/ case is not.
+// Neither is decoration for the other.
+//
+// A false positive here costs one close and one re-attach, which is an event's
+// worth of latency; a false negative costs every event from then on. That is
+// why the pair errs towards reporting a fault, and why the guard against it
+// erring too far is its own test.
+//
+// What a storm costs if nobody notices: scheduleBroadcast() re-arms its 150 ms
+// debounce sixty thousand times a second. That used to mean the board never
+// broadcast again while going on answering requests, from a brief epoch that no
+// longer moves; since T-0461 the maximum delay above turns it into one frame a
+// second instead of none, which is a degradation rather than a silence — but a
+// frame a second saying "everything changed" is still a board nobody should
+// have to read, so detecting the fault here remains the fix and the ceiling
+// remains the net under it.
+//
+// The third rule, and the one that costs nothing to add (T-0483). The two
+// above are read off the EVENT, and after a directory is removed and put
+// straight back in one operation — `rm -rf doc && git checkout doc` — the event
+// says nothing is wrong: by the time the callback looks, the name is relative
+// and the path exists again. Measured on Linux (WSL2 ext4, node v22.23.2), 24
+// replacements in one tick: the stale handle went on delivering events in every
+// run, and in the runs where nothing was detected it delivered 4 of them and
+// then fell silent for ever. So the event is there to be judged; what was
+// missing was a question about the DIRECTORY rather than about the event.
+//
+// `birthtimeNs` is that question, and it is the only field of the four that can
+// ask it. Measured by the reviewer of this card, 50 rounds per scenario with an
+// fs.watch held throughout, on Windows 11 / node 24 and Linux ext4 / node 22
+// and 24: it never moved on a new file, an edited file, a deleted file or a new
+// subdirectory, and always moved when the directory was replaced. `ctimeNs` and
+// `mtimeNs` move on every edit that adds or removes an entry — 50/50 on Linux,
+// 35-40/50 on Windows — so either would report a fault on a board doing nothing
+// but its job. `ino` is worse than useless here: inotify does not pin the
+// inode, so ext4 hands the just-freed number straight back to the replacement
+// (0/300 with a watch held, 300/300 with an open fd), and a rule on it would
+// have been silent in exactly the case this card is about.
+//
+// `{ bigint: true }` is not a preference. Nanosecond timestamps and Windows
+// inode numbers both run past Number.MAX_SAFE_INTEGER: read as Numbers, 200
+// distinct Windows inodes collapsed to 199 distinct values in a sample of 200.
+//
+// It costs no extra syscall, because it replaces one: `fs.existsSync` was
+// already a stat, and one `fs.statSync` now answers both questions — a throw is
+// "gone", a moved birthtime is "replaced".
+function watchFault(dir, filename, birthtimeNs) {
+  if (filename && path.isAbsolute(String(filename))) {
+    return 'the handle reports the directory itself instead of an entry in it';
   }
+  let stat;
+  try {
+    stat = fs.statSync(dir, { bigint: true });
+  } catch {
+    return 'the directory is gone';
+  }
+  // Disabled rather than defaulted when there is nothing to compare. Not every
+  // filesystem carries a birth time — measured on this machine, a Windows drive
+  // seen from WSL through drvfs reports 0 for every directory — and a board
+  // that cannot read one must behave exactly as it did before this rule
+  // existed. A fault is never reported from a comparison that could not be
+  // made.
+  if (birthtimeNs && stat.birthtimeNs !== birthtimeNs) {
+    // Its own words, because it is its own fault: the directory at this path is
+    // not gone, it is somebody else's. A reader told "the directory is gone"
+    // about a directory that is plainly there would go looking for the wrong
+    // thing.
+    return (
+      'the directory at this path was created after the watch was opened, so it is not the one ' +
+      'this handle is watching'
+    );
+  }
+  return null;
+}
+
+// The re-attach schedule, in milliseconds, and its bound.
+//
+// The bound is what the observed fault costs to recover from: a watched
+// directory that goes away and comes back does so inside one operation — a git
+// checkout, an archive rotation, `rm -rf doc && git checkout doc` — which
+// finishes well inside a second even on this project's 320 briefs. Six
+// attempts over 6.3 s is an order of magnitude of margin on that, and short
+// enough that the giving-up line is printed while whoever caused it is still
+// looking at the terminal.
+//
+// Bounded rather than endless because a board retrying for ever against a
+// directory that is not coming back is a busy board doing nothing. Giving up
+// is therefore announced, and loudly: from that moment the board's answers are
+// stale and nothing else would say so.
+//
+// This is not polling. Nothing here reads the directory on a timer to find
+// changes; the timer exists only to re-establish a watch after an event said
+// the current one is broken, and it stops as soon as one attaches.
+// The budget is per incident, not per board: retry() zeroes it on every
+// successful re-attach, so a board up for a week meets a hiccup a month with
+// six fresh attempts rather than with what earlier ones left over.
+const WATCH_RETRY_MS = [100, 200, 400, 800, 1600, 3200];
+
+/**
+ * A directory watcher that re-attaches when it breaks, and says so either way.
+ *
+ * `onReattach` is called after a successful re-attach because the window
+ * between the fault and it was blind: whatever changed in there arrived with
+ * no event, so the caller has to assume everything did.
+ *
+ * `announceAttach` says that this supervisor is itself a recovery — the caller
+ * watched this directory, lost it, and is building the way back by hand. Only
+ * then does a first attach say so; a first attach on a directory this board has
+ * never watched is not news (T-0480).
+ */
+function supervisedWatch(dir, onChange, { onReattach, announceAttach = false } = {}) {
+  let handle = null;
+  // The birth time of the directory this handle was opened on, or null when
+  // there is none to compare against. Null disables the third rule in
+  // watchFault(); it never stands for "faulted".
+  let birthtimeNs = null;
+  let timer = null;
+  let attempt = 0;
+  let broken = false;
+  let closed = false;
+
+  const drop = () => {
+    // Cleared first and unconditionally, so a fault can never be judged against
+    // the record of a handle that is already gone.
+    birthtimeNs = null;
+    if (!handle) return;
+    try {
+      handle.close();
+    } catch {
+      /* already closed */
+    }
+    handle = null;
+  };
+
+  const attach = () => {
+    try {
+      handle = fs.watch(dir, { persistent: true }, (event, filename) => {
+        const fault = watchFault(dir, filename, birthtimeNs);
+        if (fault) fail(fault);
+        else onChange(event, filename);
+      });
+    } catch (e) {
+      return e.message;
+    }
+    // Read AFTER the watch is open, and the order is the whole safety of it. A
+    // directory replaced between the stat and the watch would leave the record
+    // describing an older directory than the handle — and then every event
+    // reports a fault on a healthy board, for ever. Replaced between the watch
+    // and the stat, the record describes a newer one, and the rule simply stays
+    // quiet: the same blindness as before this rule existed, which is the side
+    // to be wrong on.
+    try {
+      birthtimeNs = fs.statSync(dir, { bigint: true }).birthtimeNs || null;
+    } catch {
+      // The directory went away in that gap. The watch is real and its own next
+      // event will say so; the rule is left disabled rather than armed from a
+      // guess.
+      birthtimeNs = null;
+    }
+    // The 'error' event still gets a handler: the storm above is what Windows
+    // does, while inotify does report queue overflow and a removed watch as
+    // one. An unhandled 'error' on an EventEmitter throws, so leaving this off
+    // was also how a watcher took the whole request handler's crash path.
+    handle.on('error', (e) => fail(`${e.code || 'error'}: ${e.message}`));
+    return null;
+  };
+
+  const schedule = (reason) => {
+    if (attempt >= WATCH_RETRY_MS.length) {
+      const total = WATCH_RETRY_MS.reduce((a, b) => a + b, 0) / 1000;
+      console.error(
+        `WARNING: briefboard gave up re-attaching the watcher on ${dir} after ` +
+          `${WATCH_RETRY_MS.length} attempts over ${total}s (${reason}). Changes there ` +
+          'are no longer noticed: this board goes on answering, and its answers stop ' +
+          'changing. Restart it.'
+      );
+      return;
+    }
+    const wait = WATCH_RETRY_MS[attempt++];
+    console.error(
+      `briefboard: the watcher on ${dir} stopped working (${reason}); re-attaching in ` +
+        `${wait}ms (attempt ${attempt} of ${WATCH_RETRY_MS.length}).`
+    );
+    timer = setTimeout(retry, wait);
+    timer.unref();
+  };
+
+  const retry = () => {
+    timer = null;
+    if (closed) return;
+    const failure = attach();
+    if (failure) {
+      schedule(failure);
+      return;
+    }
+    broken = false;
+    console.error(
+      `briefboard: the watcher on ${dir} is attached again (attempt ${attempt} of ` +
+        `${WATCH_RETRY_MS.length}).`
+    );
+    attempt = 0;
+    if (onReattach) onReattach();
+  };
+
+  // One storm produces one response: the handle is closed on the first bad
+  // event, but callbacks already queued behind it still arrive.
+  const fail = (reason) => {
+    if (closed || broken) return;
+    broken = true;
+    drop();
+    schedule(reason);
+  };
+
+  const initial = attach();
+  if (initial) {
+    // Never attached, which is a different thing from attached and then broken,
+    // and the retry schedule is only for the second. The schedule is sized for
+    // a directory that goes away and comes back inside one operation; a
+    // directory that is not there when the board starts is the "not created
+    // yet" case, where six attempts over 6.3 s neither create it nor tell the
+    // reader anything the first line did not. Running the board from the wrong
+    // directory is the ordinary way to arrive here, and it used to print six
+    // lines saying a watcher had "stopped working" about a directory that had
+    // never existed.
+    console.error(
+      `WARNING: briefboard cannot watch ${dir} (${initial}). Changes there will not be ` +
+        'noticed: this board answers from what it read at start-up until it is restarted.'
+    );
+  } else if (announceAttach) {
+    // The retry ladder's wording, unchanged: it is the same news, and the
+    // phrase is what tests/watcher-supervision.test.js matches on. Only the
+    // parenthesis differs, because there is no attempt to count — this way back
+    // was not scheduled, it was waited for.
+    console.error(`briefboard: the watcher on ${dir} is attached again (the directory came back).`);
+  }
+
+  return {
+    /** False only once the retries are spent, which is when a caller may replace it. */
+    alive: () => Boolean(handle) || Boolean(timer),
+    close: () => {
+      closed = true;
+      clearTimeout(timer);
+      timer = null;
+      drop();
+    },
+    /**
+     * The watch is gone and the CALLER, not the retry ladder, owns the way
+     * back — it knows from outside that the directory has been removed and
+     * will attach a fresh supervisor when it returns.
+     *
+     * Tears down exactly as close() does, and says so. Silently destroying a
+     * supervisor in the middle of the recovery it had just announced is what
+     * left the reader with a `stopped working` and nothing after it, on every
+     * Linux run and on a loaded Windows one (T-0480).
+     */
+    lost: (reason) => {
+      // Not twice for one incident: a fault that got here first has already
+      // printed this line and armed the retry that the teardown below cancels.
+      // The announcement that follows is then the lazy re-attach's, not this
+      // one's.
+      const announce = !closed && !broken;
+      closed = true;
+      clearTimeout(timer);
+      timer = null;
+      drop();
+      // No numbered attempt and no promise of one: nothing is scheduled here.
+      if (announce) {
+        console.error(
+          `briefboard: the watcher on ${dir} stopped working (${reason}); it will be ` +
+            'attached again when the directory comes back.'
+        );
+      }
+    },
+  };
 }
 
 // fs.watch is not reliably recursive across platforms, so watching DOC_DIR does
@@ -332,31 +793,70 @@ function watchDir(dir, onChange) {
 // attached lazily and re-attached if the directory is removed and recreated.
 let briefWatcher = null;
 
+// Whether this board has had a watch on doc/brief/ and lost it. It is what
+// tells the two supervisors this directory can get apart: the one built after a
+// loss is a recovery and announces itself, while the first one on a project
+// whose first brief has not been written yet is not, and stays silent. Without
+// the distinction the board either says nothing about a watch it promised to
+// get back (T-0480) or greets every fresh project with a re-attach it never
+// lost.
+let briefWatchLost = false;
+
+// Bumped on every event in doc/brief/, and folded into the board's ETag and
+// cache key below.
+//
+// It is there because a card's payload stopped depending on doc/backlog.md
+// alone when the review marker arrived (T-0419): how much of a card's criteria
+// its record covers, and which of its rows went stale, are read out of the
+// brief files. The cache is keyed on the backlog's mtime+size, so without this
+// an edited criterion changed nothing the board could see - the marker would go
+// on saying "9 reviewed" about rows the edit had just made stale, and a
+// conditional GET would be answered 304 with the same stale count. That is
+// precisely the reading the hash in a row exists to prevent.
+//
+// A counter rather than a stat over the directory: the alternative is a readdir
+// plus a stat per brief on every /api/board request and every broadcast, which
+// is 17 ms for this project's 320 briefs (measured 2026-08-26) against 6 ms to
+// read the whole backlog - paid on the path whose entire purpose is to answer
+// without reading anything.
+let briefEpoch = 0;
+
+function onBriefEvent() {
+  briefEpoch++;
+  scheduleBroadcast();
+}
+
 function ensureBriefWatch() {
   const exists = fs.existsSync(BRIEF_DIR);
   if (briefWatcher && !exists) {
-    try {
-      briefWatcher.close();
-    } catch {
-      /* already closed */
-    }
+    // lost(), not close(): this runs on a doc/ event, which for a removed
+    // doc/brief/ arrives while that watcher's own fault handling is in flight —
+    // close() cancelled the retry it had just promised, so the `is attached
+    // again` the board owed the reader became impossible (T-0480).
+    briefWatcher.lost('the directory is gone');
     briefWatcher = null;
+    briefWatchLost = true;
+    briefEpoch++;
     return;
   }
-  if (briefWatcher || !exists) return;
-  briefWatcher = watchDir(BRIEF_DIR, scheduleBroadcast);
-  if (briefWatcher) {
-    briefWatcher.on('error', () => {
-      // The handle is unusable after an error (the dir vanished, say); drop it
-      // so ensureBriefWatch() can re-attach later.
-      try {
-        briefWatcher.close();
-      } catch {
-        /* already closed */
-      }
-      briefWatcher = null;
-    });
-  }
+  if (!exists) return;
+  // A recovery already in flight is left alone; only a supervisor that has
+  // spent its retries is replaced. That is the second way back this watcher
+  // has and doc/ does not — a fresh project may not get its first brief for
+  // hours, so lazy attachment on a doc/ event stays the mechanism for "not
+  // created yet", and the retry schedule is only for "attached, then broke".
+  if (briefWatcher && briefWatcher.alive()) return;
+  // A supervisor that has spent its retries is replaced silently and does not
+  // set the flag: announcing a re-attach after the board has said it gave up
+  // would contradict the one product fact waitForReattach rests on (T-0475).
+  if (briefWatcher) briefWatcher.close();
+  briefWatcher = supervisedWatch(BRIEF_DIR, onBriefEvent, {
+    onReattach: onBriefEvent,
+    announceAttach: briefWatchLost,
+  });
+  briefWatchLost = false;
+  // The directory appeared, so every brief in it is new to this board.
+  briefEpoch++;
 }
 
 // A doc/ event may be the first appearance of doc/brief/, so reconcile that
@@ -385,9 +885,18 @@ const LOCK_RETRY_AFTER_S = '1';
 // A lock-acquire timeout is "busy, retry", not "the server is broken": 500 makes
 // the board and the user treat routine contention as a fault. Anything without
 // its own httpStatus tag is still a genuine 500.
+//
+// `e.reason` rides along when the thrower set one (T-0323). It is the same
+// machine-readable class /done and /remove-worktree have always answered with,
+// and it exists so a client never has to tell two refusals apart by reading the
+// English beside it: `tools/task.mjs start` used to match /unfinished
+// dependencies/ against this very message, so rewording a sentence in this file
+// silently changed a caller's exit code. The message stays exactly as it was —
+// the field is added BESIDE it, never instead of it, so every existing client
+// keeps working and a person still gets a sentence.
 function failRequest(res, e) {
   if (e.httpStatus) {
-    json(res, e.httpStatus, { error: e.message });
+    json(res, e.httpStatus, e.reason ? { error: e.message, reason: e.reason } : { error: e.message });
     return;
   }
   if (e.code === LOCK_TIMEOUT_CODE) {
@@ -399,17 +908,23 @@ function failRequest(res, e) {
     );
     return;
   }
-  json(res, 500, { error: e.message });
+  console.error('unexpected request failure:', e);
+  json(res, 500, { error: UNHANDLED_THROW_ANSWER });
 }
 
 // ---------- UI HTML cache ----------
 // statSync is cheap and always reflects the current file, so keeping the bytes
 // in memory keyed on mtime saves the read without ever serving stale content.
-let uiCache = { mtimeMs: -1, body: null };
+// The policy is computed here rather than at the response, because it is derived
+// from these very bytes: its script and style sources are the hashes of the
+// page's own inline blocks (server/csp.js), so it goes stale exactly when the
+// body does and is refreshed by the same mtime check (T-0399).
+let uiCache = { mtimeMs: -1, body: null, csp: null };
 function readUiHtml() {
   const { mtimeMs } = fs.statSync(UI_HTML);
   if (uiCache.body === null || mtimeMs !== uiCache.mtimeMs) {
-    uiCache = { mtimeMs, body: fs.readFileSync(UI_HTML) };
+    const body = fs.readFileSync(UI_HTML);
+    uiCache = { mtimeMs, body, csp: contentSecurityPolicy(body.toString('utf8')) };
   }
   return uiCache;
 }
@@ -451,7 +966,7 @@ function boardStats() {
 }
 
 function boardEtag({ stat, archive }) {
-  return `W/"${stat.mtimeMs}-${stat.size}-${archive ? `${archive.mtimeMs}-${archive.size}` : 'none'}"`;
+  return `W/"${stat.mtimeMs}-${stat.size}-${archive ? `${archive.mtimeMs}-${archive.size}` : 'none'}-b${briefEpoch}"`;
 }
 
 // `blockedBy` (unfinished prerequisites, T-0087) is resolved here, not in the
@@ -465,17 +980,101 @@ function boardEtag({ stat, archive }) {
 // read exactly as they did. An id that is in both files - what an interrupted
 // archive run leaves behind - is shown once, taken from the live backlog, which
 // is the copy every command still writes to; `validate` reports the duplicate.
+// What a card's review record (T-0384) says about its criteria, as numbers, for
+// the marker the board draws on a card in Review (T-0419).
+//
+// Numbers and nothing else, and that is the design: the board draws the ABSENCE
+// - how many criteria carry no row, how many rows went stale under a brief
+// edited after they were written, how many verdicts rest on no evidence at all.
+// It never draws a verdict. "3 of 9 reviewed" tells a reviewer whether to look;
+// a tick tells them to stop looking, which is the opposite of what the record is
+// for.
+//
+// Derived on this side for `blockedBy`'s reason and one more: the criteria live
+// in doc/brief/*.md, which the page cannot read, and telling a stale row from a
+// current one is a sha256 over the criterion's text, which a page served over
+// plain http has no synchronous way to compute at all.
+//
+// `briefsUnread` is the fail-closed half. A brief with no file, or one this
+// version finds no criteria in, is COUNTED - never folded into the totals as
+// zero criteria, because 0 of 0 reads as a fully reviewed card, and that is the
+// one wrong answer nobody looking at the marker could detect. The CLI refuses
+// the same reading for the same reason.
+function reviewSummary(task) {
+  const records = parseReviewRecords(task.description);
+  const summary = {
+    records: records.length,
+    rows: records.reduce((n, r) => n + r.rows.length, 0),
+    // Fenced blocks under a record heading that this version cannot parse.
+    unreadable: records.reduce((n, r) => n + r.unreadable, 0),
+    criteria: 0,
+    covered: 0,
+    stale: 0,
+    uncovered: 0,
+    unevidenced: 0,
+    briefsUnread: 0,
+    // Rows this card's briefs have no criterion for any more, either because a
+    // brief was shortened or because the number was never one it had. Counted
+    // for `unreadable`'s reason: a row that addresses nothing is not a row that
+    // is not there.
+    unattached: 0,
+  };
+  const linked = new Set(task.briefs);
+  for (const record of records) {
+    for (const row of record.rows) {
+      if (!linked.has(row.brief)) summary.unattached++;
+    }
+  }
+  for (const briefId of task.briefs) {
+    let criteria = [];
+    try {
+      const file = findBriefFile(BRIEF_DIR, briefId);
+      criteria = file ? extractCriteria(fs.readFileSync(file, 'utf8')) : [];
+    } catch {
+      // The file went away between the lookup and the read, or is unreadable.
+      // A board must not fall over because a brief did.
+      criteria = [];
+    }
+    if (criteria.length === 0) {
+      summary.briefsUnread++;
+      continue;
+    }
+    const coverage = reviewCoverage(records, criteria, briefId);
+    summary.criteria += coverage.criteria;
+    summary.covered += coverage.covered;
+    summary.stale += coverage.stale.length;
+    summary.uncovered += coverage.uncovered.length;
+    summary.unevidenced += coverage.unevidenced.length;
+    summary.unattached += coverage.unattached;
+  }
+  return summary;
+}
+
 function boardTasks(text) {
   const merged = new Map();
   for (const t of readArchivedTasks(BACKLOG)) merged.set(t.id, t);
   for (const t of parseBacklog(text)) merged.set(t.id, t);
   const tasks = [...merged.values()];
   const byId = new Map(tasks.map((t) => [t.id, t]));
-  return tasks.map((t) => ({
-    ...t,
-    blockedBy: blockingDependencies(t, byId),
-    awaitingAnswer: awaitsAnswer(t),
-  }));
+  return tasks.map((t) => {
+    const entry = {
+      ...t,
+      blockedBy: blockingDependencies(t, byId),
+      awaitingAnswer: awaitsAnswer(t),
+    };
+    // Only above 1 (T-0343). Round 1 is every task that was never sent back, so
+    // stamping it on all of them would put a number on every card in the project
+    // to say "nothing happened" — and a card that never went back to review has
+    // to look exactly as it did before this field existed. Absent means one.
+    const round = reworkRound(t);
+    if (round > 1) entry.round = round;
+    // Only in `review`, which is both where the marker is drawn and what bounds
+    // the work: this runs for every task on every rebuild, and reading the
+    // briefs of a thousand closed cards to draw nothing on any of them would be
+    // paid on every single change to the backlog.
+    if (t.status === 'review') entry.review = reviewSummary(t);
+    return entry;
+  });
 }
 // Static for the process's lifetime (session commands, bind address and project
 // name are read once at start-up), so it is serialized alongside the parsed
@@ -654,6 +1253,163 @@ function jsonContentType(res, req) {
   return true;
 }
 
+function storageSnapshot() {
+  const data = { ...storage.snapshot(), history: storageHistory.snapshot() };
+  const cleanup = storageCleanup.view(data);
+  return cleanup.enabled || cleanup.hints.length ? { ...data, cleanup: { available: true, ...cleanup } } : data;
+}
+
+function storageCleanupRequest(req, res, route, body, headers) {
+  const keys = Object.keys(body);
+  if (route === '/api/storage/cleanup/preview' && !keys.length) {
+    storageCleanup.preview();
+    json(res, 200, storageSnapshot(), headers);
+    return;
+  }
+  let operation;
+  if (route === '/api/storage/cleanup/run' && keys.length === 1 &&
+      typeof body.planId === 'string' && CLEANUP_TOKEN.test(body.planId)) {
+    operation = storageCleanup.execute(body.planId);
+  } else if (route === '/api/storage/cleanup/policy' && keys.length === 2 &&
+             typeof body.automatic === 'boolean' && validCleanupDays(body.days)) {
+    operation = storageCleanup.setPolicy(body);
+  } else {
+    json(res, 400, { error: 'invalid cleanup request' }, headers);
+    return;
+  }
+  operation.then(ok => {
+    json(res, ok ? 200 : 409, storageSnapshot(), headers);
+  }).catch(error => answerUnhandledThrow(req, res, error));
+}
+
+function ownerStorageRequest(req) {
+  const value = typeof req.headers.host === 'string' ? req.headers.host.match(HOST_HEADER_RE) : null;
+  const name = value?.[1].replace(/^\[|\]$/g, '').toLowerCase();
+  const proxy = Object.keys(req.headers).some(key => key === 'forwarded' || key === 'via' || key === 'x-real-ip' || key.startsWith('x-forwarded-'));
+  return isLoopbackHost(HOST) && isLoopbackRemote(req) && isLoopbackHost(name) && !proxy &&
+    (value[2] ? Number(value[2]) : HTTP_DEFAULT_PORT) === server.address()?.port &&
+    sameOrigin(req) && !['cross-site', 'same-site'].includes(req.headers['sec-fetch-site']);
+}
+
+function insightsRequest(req, res, url) {
+  const headers = { 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'X-Content-Type-Options': 'nosniff' };
+  if (!ownerStorageRequest(req)) {
+    json(res, 403, { error: 'insights-owner-local-only' }, headers);
+    return;
+  }
+  if (req.method !== 'GET') {
+    json(res, 405, { error: 'method-not-allowed' }, { ...headers, Allow: 'GET' });
+    return;
+  }
+  void insightsResponse(url, { projectRoot: PROJECT, projectName: PROJECT_NAME }).then(({ status, body, filename, collector }) => {
+    if (filename) headers['Content-Disposition'] = 'attachment; filename="' + filename + '"';
+    if (typeof body === 'string') {
+      res.writeHead(status, {
+        ...headers, 'Content-Type': 'text/csv; charset=utf-8',
+        'X-BriefBoard-Insights-Partial': String(collector.truncated || collector.collectorError ||
+          collector.malformed > 0 || collector.dropped > 0 || collector.uncommitted > 0),
+      });
+      res.end(body);
+    } else {
+      json(res, status, body, headers);
+    }
+  }).catch(() => json(res, 503, { error: 'insights-unavailable' }, headers));
+}
+
+function refreshStoragePolicy() {
+  return storagePolicy.reload().then(() => storageHistory.setThresholds(storagePolicy.effective()));
+}
+
+function storagePolicyView(policy = storagePolicy.view()) {
+  const scan = storage.snapshot();
+  const measured = scan.latest?.complete && Date.now() - Date.parse(scan.latest.finishedAt) <= scan.staleAfterMs
+    ? scan.latest.projects : [];
+  const roots = new Map(storage.policyScopes().map(row => [storageScopeKey(row.root), row.id]));
+  return { ...policy, projects: policy.projects.map(row => ({ ...row,
+    observedBytes: measured.find(project => project.id === roots.get(row.key))?.logicalBytes ?? null })),
+    refusal: storageAdmission.view() };
+}
+
+async function storagePolicyRequest(req, res, route, body, headers) {
+  try {
+    if (route === '/api/storage/override') {
+      await refreshStoragePolicy();
+      if (Object.keys(body).length !== 1 || typeof body.id !== 'string' || !/^[a-f0-9-]{36}$/.test(body.id)) {
+        json(res, 400, { reason: 'storage-policy-invalid' }, headers);
+      } else if (!storageAdmission.authorize(body.id)) json(res, 409, { reason: 'storage-override-expired' }, headers);
+      else json(res, 200, storagePolicyView(), headers);
+      return;
+    }
+    const reset = route === '/api/storage/settings/reset';
+    if (Object.keys(body).length !== (reset ? 2 : 3) || !Object.hasOwn(body, 'scope') ||
+        !Object.hasOwn(body, 'revision') || (!reset && (!Object.hasOwn(body, 'values') || body.values === null))) {
+      json(res, 400, { reason: 'storage-policy-invalid' }, headers);
+      return;
+    }
+    const preview = route === '/api/storage/settings/preview';
+    const next = await storagePolicy.change({ ...body, values: reset ? null : body.values }, preview);
+    if (!preview) storageHistory.setThresholds(storagePolicy.effective());
+    json(res, 200, storagePolicyView(next), headers);
+  } catch (error) {
+    if (!error.policyCode) return answerUnhandledThrow(req, res, error);
+    json(res, error.policyCode === 'storage-policy-invalid' ? 400 : 409,
+      { reason: error.policyCode, ...(error.policyDetail ? { detail: error.policyDetail } : {}) }, headers);
+  }
+}
+
+function storageRequest(req, res, route) {
+  const headers = { 'Cache-Control': 'no-store' };
+  if (!ownerStorageRequest(req)) {
+    json(res, 403, { error: 'storage is available only on the direct local board' }, headers);
+    return;
+  }
+  if (req.url !== route) {
+    json(res, 400, { error: 'storage accepts no URL parameters' }, headers);
+    return;
+  }
+  const alerts = route === '/api/storage/alerts';
+  const settings = route === '/api/storage/settings';
+  const read = route === '/api/storage' || alerts || settings;
+  const method = read ? 'GET' : 'POST';
+  if (req.method !== method) {
+    json(res, 405, { error: 'method not allowed' }, { ...headers, Allow: method });
+    return;
+  }
+  if (read) {
+    if (settings) {
+      refreshStoragePolicy().then(() => json(res, 200, storagePolicyView(), headers))
+        .catch(error => answerUnhandledThrow(req, res, error));
+      return;
+    }
+    // Direct local view requests initialize the cache. With no configured roots
+    // this is capacity observation only. Configured jobs already start after bind.
+    storage.start();
+    json(res, 200, alerts ? { alerts: storageHistory.alerts() } : storageSnapshot(), headers);
+    return;
+  }
+  if (!jsonContentType(res, req)) return;
+  readJsonBody(req, (err, body) => {
+    if (err) {
+      json(res, err.httpStatus || 400, { error: 'invalid storage request' }, headers);
+      return;
+    }
+    if (CLEANUP_ROUTES.has(route)) {
+      storageCleanupRequest(req, res, route, body, headers);
+      return;
+    }
+    if (STORAGE_POLICY_ROUTES.has(route)) {
+      void storagePolicyRequest(req, res, route, body, headers);
+      return;
+    }
+    if (Object.keys(body).length) {
+      json(res, 400, { error: 'storage accepts no request fields' }, headers);
+      return;
+    }
+    const changed = route === '/api/storage/refresh' ? storage.refresh() : storage.cancel();
+    json(res, changed ? 202 : 200, storageSnapshot(), headers);
+  });
+}
+
 // Shared body of the narrow writing endpoints below. Callers pass the source
 // statuses they accept and a `mutate(task, tasks)` doing their one hard-coded
 // edit, so this stays "run one specific write safely" and never becomes "set
@@ -674,7 +1430,7 @@ function jsonContentType(res, req) {
 // /start is the one caller that compensates for its own write when the dispatch
 // never reached a session (T-0325) — a second, conditional write it makes itself
 // inside its `after`, never something this helper does for anybody.
-function applyNarrowWrite(res, id, allowedFrom, conflictMessage, mutate, after) {
+function applyNarrowWrite(req, res, id, allowedFrom, conflictMessage, mutate, after) {
   let result;
   try {
     result = updateBacklog(BACKLOG, (tasks) => {
@@ -682,11 +1438,18 @@ function applyNarrowWrite(res, id, allowedFrom, conflictMessage, mutate, after) 
       if (!task) {
         const e = new Error(`${id} not found`);
         e.httpStatus = 404;
+        // The two classes every endpoint routed through here can refuse with,
+        // named rather than left to the caller's reading of the message (T-0323).
+        // They are the CLI's own exit-code names (BOARD_EXITS in
+        // server/boardstatus.js), not a second vocabulary invented here: a new
+        // spelling for a class that already has one is worse than no field.
+        e.reason = 'no-task';
         throw e;
       }
       if (!allowedFrom.includes(task.status)) {
         const e = new Error(conflictMessage);
         e.httpStatus = 409;
+        e.reason = 'bad-status';
         throw e;
       }
       return mutate(task, tasks);
@@ -703,15 +1466,21 @@ function applyNarrowWrite(res, id, allowedFrom, conflictMessage, mutate, after) 
     .then(() => after(result))
     .then((extra) => json(res, 200, { ...result, ...extra }))
     .catch((e) => {
-      console.error(`post-write step for ${id} failed: ${e.message}`);
+      if (res.writableEnded || res.headersSent) {
+        answerUnhandledThrow(req, res, e);
+        return;
+      }
+      console.error(`post-write step for ${id} failed: ${e?.message ?? String(e)}`);
       json(res, 200, result);
-    });
+    })
+    .catch((e) => answerUnhandledThrow(req, res, e));
 }
 
 // NOT a generic "set status" endpoint — see doc/brief/T-0017-01-drag-cancel.md.
 // The client's own check is UX only; the precondition check here is the real one.
 function handleCancelTask(req, res, id) {
   applyNarrowWrite(
+    req,
     res,
     id,
     ['backlog', 'open'],
@@ -741,6 +1510,7 @@ function handleCancelTask(req, res, id) {
 function handleOpenTask(req, res, id) {
   let briefed = false;
   applyNarrowWrite(
+    req,
     res,
     id,
     ['backlog'],
@@ -753,7 +1523,7 @@ function handleOpenTask(req, res, id) {
       return { ok: true, id, status: task.status, profile: task.profile };
     },
     async (written) => ({
-      session: briefed ? 'briefed' : await startSessionFor(id, { profile: written.profile }),
+      session: briefed ? 'briefed' : (await startSessionFor(id, { profile: written.profile })).session,
     })
   );
 }
@@ -769,6 +1539,7 @@ function handleOpenTask(req, res, id) {
 // marker goes out by itself, because `backlog` is not one of ANSWER_STATUSES.
 function handleReturnToBacklog(req, res, id) {
   applyNarrowWrite(
+    req,
     res,
     id,
     ['open'],
@@ -812,6 +1583,7 @@ function handleReturnToBacklog(req, res, id) {
 // setup command in the same worktree.
 function handleStartTask(req, res, id) {
   applyNarrowWrite(
+    req,
     res,
     id,
     ['ready'],
@@ -830,16 +1602,29 @@ function handleStartTask(req, res, id) {
           .join(', ');
         const e = new Error(`cannot start ${id}: unfinished dependencies: ${listed}`);
         e.httpStatus = 409;
+        // The OTHER 409 /start can give, and the one that made T-0323 a card:
+        // this and the `ready` gate above are the same status code from the same
+        // endpoint, so until this field existed the only thing separating them
+        // was the wording of this sentence. Reword it freely now — the class
+        // travels in `reason`, and a test asserts exactly that (T-0323).
+        e.reason = 'blocked';
         throw e;
       }
       task.status = 'in_progress';
       return { ok: true, id, status: task.status, profile: task.profile };
     },
     async (written) => {
-      const session = await startSessionFor(id, {
+      // `elsewhere` is deliberately not read here, and /rework does read it
+      // (T-0390). The card this moved was `ready`, so a session already running
+      // on it — this board's or another's — is a task legitimately taken by an
+      // agent, and putting it back to `ready` under a live one is the state
+      // KEEPS_THE_TASK_TAKEN exists to prevent. /rework's card was `review`,
+      // where a live session means the dispatch had nothing to do at all.
+      const { session } = await startSessionFor(id, {
         kind: 'worker',
         isolate: true,
         profile: written.profile,
+        ownerLocal: ownerStorageRequest(req),
       });
       if (KEEPS_THE_TASK_TAKEN.has(session)) return { session };
       return { session, ...rollBackDispatch(id, session, 'ready') };
@@ -866,10 +1651,20 @@ function handleStartTask(req, res, id) {
 //                 moved. /start's card was `ready`, and a session on it is a task
 //                 legitimately taken; here a live session means the dispatch has
 //                 nothing to do — the review session is running, or the worker
-//                 still is. It is read from the REGISTRY and never inferred from
-//                 the status, which cannot tell a dead session from a live one.
-//                 Refusing first is also what keeps doc/backlog.md untouched by a
-//                 refusal.
+//                 still is. It is read from the SESSION RECORDS and never inferred
+//                 from the status, which cannot tell a dead session from a live
+//                 one. Refusing first is also what keeps doc/backlog.md untouched
+//                 by a refusal.
+//
+//                 What those records are is half the answer and not all of it
+//                 (T-0390): sessionRunner.get() reads this board's memory, and
+//                 restore() deliberately skips another live board's running
+//                 records, so a second board on the same project (T-0102) gets
+//                 past this check. It is the registry FILE that catches that one,
+//                 under the lock, inside the dispatch — and /rework's `after` step
+//                 then gives back what it had already written. Asking the file
+//                 here as well would buy nothing and cost every dispatch a read
+//                 and a liveness check.
 //   the branch  — `task/T-NNNN` is what carries the work already done. Gone, it
 //                 is not an ambiguity: prepareWorktree() would create it afresh
 //                 from HEAD, and the session would begin without the work it is
@@ -882,7 +1677,22 @@ function handleStartTask(req, res, id) {
 // `branchLoss` is the half of that last refusal only the caller can word: what
 // starting from HEAD would cost is a round for one of them and the work being
 // resumed for the other.
-function guardWorkerDispatch(res, id, { from, conflict, branchLoss }, then) {
+
+// The branch half of that guard, on its own, because a third caller cannot take
+// the whole of it: /answer's restart happens AFTER a write it must not undo, so
+// it needs the question answered without the 409 this helper sends (T-0393). One
+// expression for all three, so no caller can come to a different conclusion about
+// the same repository.
+//
+// Only on a fact git actually established. A git that is missing, a project that
+// is not a repository, a call that timed out — none of them say the branch is
+// gone, and the dispatch refuses them on its own with its own reason a moment
+// later (T-0091), which is a truer answer than this one.
+function branchIsGone(state, id) {
+  return state.git === 'ok' && !(state.branches || []).includes(BRANCH_PREFIX + id);
+}
+
+function guardWorkerDispatch(req, res, id, { from, conflict, branchLoss }, dispatch) {
   let task;
   try {
     task = parseBacklog(fs.readFileSync(BACKLOG, 'utf8')).find((t) => t.id === id);
@@ -907,11 +1717,7 @@ function guardWorkerDispatch(res, id, { from, conflict, branchLoss }, then) {
     return;
   }
   gitOps.inspect(id).then((state) => {
-    // Only on a fact git actually established. A git that is missing, a project
-    // that is not a repository, a call that timed out — none of them say the
-    // branch is gone, and the dispatch refuses them on its own with its own
-    // reason a moment later (T-0091), which is a truer answer than this one.
-    if (state.git === 'ok' && !(state.branches || []).includes(BRANCH_PREFIX + id)) {
+    if (branchIsGone(state, id)) {
       json(res, 409, {
         error: `there is no ${BRANCH_PREFIX + id} branch: ${branchLoss}`,
         reason: 'no-branch',
@@ -919,8 +1725,8 @@ function guardWorkerDispatch(res, id, { from, conflict, branchLoss }, then) {
       });
       return;
     }
-    then(task);
-  }, (e) => failRequest(res, e));
+    return dispatch(task);
+  }, (e) => failRequest(res, e)).catch((e) => answerUnhandledThrow(req, res, e));
 }
 
 // The dispatch a card returned for review never had (T-0329).
@@ -937,6 +1743,7 @@ function guardWorkerDispatch(res, id, { from, conflict, branchLoss }, then) {
 function handleReworkTask(req, res, id) {
   const conflict = 'task is not in review, it cannot be sent back for rework from the UI';
   guardWorkerDispatch(
+    req,
     res,
     id,
     {
@@ -945,29 +1752,73 @@ function handleReworkTask(req, res, id) {
       branchLoss: 'the previous round is not here, and a rework would start from HEAD and lose it',
     },
     () => {
+      // Captured under the first lock and read under the second (see the mutator
+      // and the rollback below). Both run inside this one request, which is what
+      // makes carrying it in a variable safe.
+      let previousReworked = null;
       applyNarrowWrite(
+        req,
         res,
         id,
         ['review'],
         conflict,
         (t) => {
-          // The round is derived and stored nowhere (decision 6): one more than the
-          // verdicts already written. A backlog field would be a compatibility
-          // question between parser versions, and this needs none.
-          const round = countReviewVerdicts(t.description) + 1;
+          // The round is now RECORDED rather than derived (T-0348): this is the
+          // transition, so this is where it gets written down. The derivation
+          // that reads it lives in parser.js's reworkRound(), because this answer
+          // is not the only place it is read: `show`, `list --json`, `summary`
+          // and the card all report it (T-0343).
+          //
+          // Order matters and is the opposite of what it used to be. The stamp
+          // must happen while the task is still `review` (recordReviewExit
+          // refuses otherwise), and the round must be read AFTER it, so that the
+          // number reported is the round now beginning.
+          //
+          // What the card carried before is kept for the rollback below, which
+          // restores that value rather than subtracting one: a card that had
+          // never been stamped must go back to having no line at all.
+          previousReworked = t.reworked;
+          recordReviewExit(t, 'in_progress');
           t.status = 'in_progress';
+          const round = reworkRound(t);
           return { ok: true, id, status: t.status, round, profile: t.profile };
         },
         async (written) => {
-          const session = await startSessionFor(id, {
+          const { session, elsewhere } = await startSessionFor(id, {
             kind: 'worker',
             isolate: true,
             profile: written.profile,
+            ownerLocal: ownerStorageRequest(req),
           });
-          if (KEEPS_THE_TASK_TAKEN.has(session)) return { session };
+          // THE RULE (T-0390): a dispatch that started no session gives back what
+          // it wrote, UNLESS the session that refused it is this board's own.
+          //
+          // The guard above refuses a live session before anything is written,
+          // but it can only see this board's — sessionRunner.get() reads memory,
+          // and restore() deliberately skips another live board's records. So a
+          // second board on the same project (T-0102) gets past it, the write
+          // happens, and startSession() then refuses on the registry file. Left
+          // to `already-running`'s membership of KEEPS_THE_TASK_TAKEN the card
+          // stayed out of `review` with a round counted for a dispatch that never
+          // occurred — the exact over-count restoreReviewExit() exists to
+          // prevent — and the session keeping it "taken" may be the REVIEW
+          // session on that other board, which then appends its verdict to a card
+          // no longer in review.
+          //
+          // So `elsewhere` decides, not a reason string: both refusals are
+          // `already-running` and neither could stop being. Rolling back is not
+          // a decision made under a live agent either — it restores exactly the
+          // `review` the guard would have left had it been able to see that
+          // session, which is what the guard's own comment says it is for.
+          if (KEEPS_THE_TASK_TAKEN.has(session) && !elsewhere) return { session };
           // Back to `review`, which is where this transition came from — the whole
           // reason the helper takes a status instead of writing `ready` itself.
-          return { session, ...rollBackDispatch(id, session, 'review') };
+          // The recorded round goes back with it: a dispatch that started nothing
+          // is not a round the card went through (T-0348).
+          return {
+            session,
+            ...rollBackDispatch(id, session, 'review', (t) => restoreReviewExit(t, previousReworked)),
+          };
         }
       );
     }
@@ -996,6 +1847,7 @@ function handleReworkTask(req, res, id) {
 // called in, and the one the watchdog already marks (T-0159).
 function handleResumeTask(req, res, id) {
   guardWorkerDispatch(
+    req,
     res,
     id,
     {
@@ -1008,11 +1860,9 @@ function handleResumeTask(req, res, id) {
     // rule as every other session start: a command line stays out of a caller's
     // reach. `status` is what the file said a moment ago, which is what this call
     // did not change.
-    (task) => {
-      Promise.resolve(
-        startSessionFor(id, { kind: 'worker', isolate: true, profile: task.profile })
-      ).then((session) => json(res, 200, { ok: true, id, status: task.status, session }));
-    }
+    (task) =>
+      startSessionFor(id, { kind: 'worker', isolate: true, profile: task.profile, ownerLocal: ownerStorageRequest(req) })
+        .then(({ session }) => json(res, 200, { ok: true, id, status: task.status, session }))
   );
 }
 
@@ -1035,6 +1885,16 @@ function handleResumeTask(req, res, id) {
 //                       live agent is the state this card exists to prevent.
 // Membership, not a list of failures: a reason added later rolls back by default,
 // which is the safe side of that mistake.
+//
+// ONE CALLER READS THIS SET WITH A CONDITION ON IT, and the condition is not part
+// of the set (T-0390). /rework wrote a status AND a rework round before
+// dispatching, and its card was `review` — where a live session means the
+// dispatch had nothing to do, rather than that the task is taken. So a /rework
+// refused by a session on ANOTHER board gives both back; a refusal by one of this
+// board's own keeps them, exactly as this set says. The condition lives at that
+// call site because it is true of that endpoint and not of this set: /start's card
+// was `ready`, and there `already-running` keeps the task taken whoever is running
+// it.
 const KEEPS_THE_TASK_TAKEN = new Set(['started', 'disabled', 'already-running']);
 
 // Undoes a dispatch's transition after one that registered no session, and
@@ -1057,7 +1917,13 @@ const KEEPS_THE_TASK_TAKEN = new Set(['started', 'disabled', 'already-running'])
 // status is restored only from exactly the state the transition left, and
 // anything else is left alone and said out loud. Do not simplify this into an
 // unconditional write.
-function rollBackDispatch(id, session, restoreTo) {
+// `undo` is an optional second thing to put back, applied under the same lock and
+// on exactly the same condition as the status (T-0348): /rework writes a round
+// down before it dispatches, and a dispatch that registered no session did not
+// happen. A parameter rather than knowledge of the caller, for the same reason
+// `restoreTo` is one — the helper serves /start too, and /start has nothing to
+// undo beyond the status.
+function rollBackDispatch(id, session, restoreTo, undo) {
   let outcome;
   try {
     outcome = updateBacklog(BACKLOG, (tasks) => {
@@ -1065,6 +1931,7 @@ function rollBackDispatch(id, session, restoreTo) {
       if (!task) return { rolledBack: false };
       if (task.status !== 'in_progress') return { rolledBack: false, status: task.status };
       task.status = restoreTo;
+      if (undo) undo(task);
       return { rolledBack: true, status: task.status };
     });
   } catch (e) {
@@ -1113,6 +1980,7 @@ function handleProfileTask(req, res, id) {
         );
       }
       applyNarrowWrite(
+        req,
         res,
         id,
         PROFILE_STATUSES,
@@ -1161,6 +2029,7 @@ function handleLabelsTask(req, res, id) {
         throw badRequest(e.message);
       }
       applyNarrowWrite(
+        req,
         res,
         id,
         STATUSES,
@@ -1189,7 +2058,7 @@ function handleLabelsTask(req, res, id) {
 // body lives here once: a second copy is how the two would drift apart on the
 // parts that must not differ — reading the profile from the file rather than from
 // the request, and refusing an unknown id or a status with nothing to run.
-function startSessionOnTask(res, id, { from, kind, conflict }) {
+function startSessionOnTask(req, res, id, { from, kind, conflict, onStarted }) {
   let task;
   try {
     task = parseBacklog(fs.readFileSync(BACKLOG, 'utf8')).find((t) => t.id === id);
@@ -1197,19 +2066,25 @@ function startSessionOnTask(res, id, { from, kind, conflict }) {
     failRequest(res, e);
     return;
   }
+  // Both refusals carry their class (T-0323), the same two names and the same
+  // spelling applyNarrowWrite uses: /review is dispatched from the CLI too, and
+  // there the reason is what the exit code is read from.
   if (!task) {
-    json(res, 404, { error: `${id} not found` });
+    json(res, 404, { error: `${id} not found`, reason: 'no-task' });
     return;
   }
   if (task.status !== from) {
-    json(res, 409, { error: conflict });
+    json(res, 409, { error: conflict, reason: 'bad-status' });
     return;
   }
   // The profile is read from the file, never taken from the request — the same
   // rule as every other session start: a command line stays out of a caller's reach.
-  Promise.resolve(startSessionFor(id, { kind, profile: task.profile })).then((session) =>
-    json(res, 200, { ok: true, id, status: task.status, session })
-  );
+  startSessionFor(id, { kind, profile: task.profile })
+    .then(({ session }) => {
+      if (session === 'started') onStarted?.();
+      json(res, 200, { ok: true, id, status: task.status, session });
+    })
+    .catch((e) => answerUnhandledThrow(req, res, e));
 }
 
 // The briefing session started by hand (T-0141). The drop into Open starts one
@@ -1219,7 +2094,7 @@ function startSessionOnTask(res, id, { from, kind, conflict }) {
 // those it is only a human can say, so the action stays offered for any task in
 // `open` on a board with BRIEFBOARD_SESSION_CMD configured.
 function handleBriefingSession(req, res, id) {
-  startSessionOnTask(res, id, {
+  startSessionOnTask(req, res, id, {
     from: 'open',
     conflict: 'task is not in open, the briefing session has nothing to brief',
   });
@@ -1237,10 +2112,11 @@ function handleBriefingSession(req, res, id) {
 // shared backlog. Isolation would put it on a copy where neither is what it
 // looks at.
 function handleReviewSession(req, res, id) {
-  startSessionOnTask(res, id, {
+  startSessionOnTask(req, res, id, {
     from: 'review',
     kind: 'orchestrator',
     conflict: 'task is not in review, the review session has nothing to review',
+    onStarted: () => observeTaskFact(PROJECT, 'review_requested', id, { dispatch: 'started' }),
   });
 }
 
@@ -1249,35 +2125,74 @@ function handleReviewSession(req, res, id) {
 // can verify and undo nothing of the one it cannot: the merge stays a human's,
 // as decided in T-0117 and not reopened here.
 //
-// The accept gate fires only on a definite "not merged" — exactly one branch
-// matches the task and the checkout's HEAD does not contain it. A task nobody
-// branched for (a documentation task, a fix made by hand) has nothing to check
-// and is accepted as it always was. With SEVERAL matching branches the board
-// says so and still accepts: refusing a human's judgement over an ambiguity the
-// board itself could not resolve would be worse than recording it. Removing a
-// worktree in that state is refused instead — that one deletes.
+// The accept gate refuses on a definite "not merged" — exactly one branch
+// matches the task and the checkout's HEAD does not contain it — and on a merge
+// check that could not be made at all (T-0389, the rule is server/closing.js).
+// A task nobody branched for (a documentation task, a fix made by hand) has
+// nothing to check and is accepted as it always was. With SEVERAL matching
+// branches the board says so and still accepts: refusing a human's judgement
+// over an ambiguity the board itself could not resolve would be worse than
+// recording it. Removing a worktree in that state is refused instead — that one
+// deletes.
+
+// What each refusal of the merge check says, beside the class in `reason`. The
+// wording of `not-merged` is the one it has always had — it names the branch and
+// what to do about it — while the other two say the opposite thing: there is
+// nothing to merge here, the check itself is what failed (T-0389).
+const ACCEPT_REFUSAL = {
+  'not-merged': (state) => `${state.branch} is not merged into ${state.head || 'HEAD'}; merge it first`,
+  timeout: () =>
+    'git did not answer, so nothing checked whether the branch is merged; ' +
+    'accepting is terminal, so the board will not record it on a check that did not happen',
+  'check-failed': () =>
+    'git could not say whether the branch is merged; accepting is terminal, so the ' +
+    'board will not record it on a check that did not happen',
+};
+
 function handleDoneTask(req, res, id) {
   gitOps.inspect(id).then((state) => {
-    if (state.branch && state.merged === false) {
+    // Three answers from git, not two, and the third one used to fall through to
+    // accept (T-0389): a git that could not be asked at all reports no branch and
+    // no merge, which is exactly what a task nobody branched for reports.
+    const check = mergeCheck(state);
+    if (!check.accept) {
+      const say = ACCEPT_REFUSAL[check.reason];
       json(res, 409, {
-        error: `${state.branch} is not merged into ${state.head || 'HEAD'}; merge it first`,
-        reason: 'not-merged',
+        error: say ? say(state) : `the merge check could not be made (${check.reason})`,
+        reason: check.reason,
         branch: state.branch,
+        detail: check.detail,
       });
       return;
     }
     applyNarrowWrite(
+      req,
       res,
       id,
       ['review'],
       'task is not in review, it cannot be accepted from the UI',
       (task) => {
+        // Accepting is an exit from review too, and stamping it is what makes
+        // the record readable at all (T-0348): a card accepted on its first
+        // review carries `- reworked: 0`, which is a statement, where an absent
+        // line would be indistinguishable from a backlog written before this
+        // existed. Without this line the field records only the cards that WERE
+        // sent back — the half nobody was ever in doubt about.
+        recordReviewExit(task, 'done');
         task.status = 'done';
         task.closed = nowStamp();
-        return { ok: true, id, status: task.status, closed: task.closed };
-      }
+        // What the acceptance rests on, in the answer (T-0389). `merged` is the
+        // only value that says a branch was verified; `no-git` and `not-a-repo`
+        // say this acceptance carries no merge check at all, which is a
+        // different fact from a verified one and used to be indistinguishable
+        // from it. Recording it on the CARD is T-0384's, not this field's.
+        return { ok: true, id, status: task.status, closed: task.closed, mergeCheck: check.check };
+      },
+      check.check === 'merged' && state.head && state.head !== 'HEAD' && state.head !== state.branch
+        ? () => observeTaskFact(PROJECT, 'integration_reachability_observed', id, { verification: 'task-branch-reachable' })
+        : undefined
     );
-  }, (e) => failRequest(res, e));
+  }, (e) => failRequest(res, e)).catch((e) => answerUnhandledThrow(req, res, e));
 }
 
 // A closed task may live in the archive, and cleaning up after it must not stop
@@ -1302,6 +2217,12 @@ const REMOVE_REFUSAL = {
   'not-merged': 'the branch is not merged, and an unmerged worktree is the only copy of its work',
   dirty: 'the worktree has uncommitted changes',
   'remove-failed': 'git refused to remove the worktree',
+  // Not the same news as `remove-failed` above, and it used to arrive as it:
+  // with no key here the fallback said "the worktree was not removed", and the
+  // card's own fallback said git refused. It did not refuse — it never answered,
+  // and `detail` names which call is outstanding (T-0317). Either phase of the
+  // removal can end this way (T-0312, T-0316).
+  timeout: 'git did not answer',
 };
 
 // The board's only write to git, and it is deliberately the narrow one: remove
@@ -1342,7 +2263,7 @@ function handleRemoveWorktree(req, res, id) {
       reason: result.reason,
       detail: result.detail || '',
     });
-  }, (e) => failRequest(res, e));
+  }, (e) => failRequest(res, e)).catch((e) => answerUnhandledThrow(req, res, e));
 }
 
 // Adding a key here is the only way to add an action — literally, since the
@@ -1521,6 +2442,148 @@ function handleCreateTask(req, res) {
   });
 }
 
+// ---------- the external item contract (T-0485) ----------
+
+/**
+ * A store read that ANSWERS however it goes (T-0548).
+ *
+ * Before this, the two GET routes below called readItems() / readDecisions()
+ * unguarded. A store file that exists and cannot be read — a directory in its
+ * place, a permission error, a Windows file lock — threw straight out of the
+ * request handler, so nothing wrote a response at all. Measured on a real board
+ * with doc/items.md made a directory: `GET /api/item` answered **400 with a
+ * zero-length body after 28.5 s**, and none of those 28.5 s were filesystem
+ * work. The read failed in under a millisecond; what took the half-minute was
+ * Node closing an unanswered request — requestTimeout (20 s, set in
+ * createBoardServer) enforced on connectionsCheckingInterval's 30 s sweep, so
+ * anywhere in 20–50 s — after which the clientError handler wrote the bodyless
+ * `400 Bad Request` that reached the client. Reproduced in isolation: the same
+ * shape with a 250 ms sweep answered at 20.1 s, and with the stock 30 s sweep
+ * at 30.0 s.
+ *
+ * That delay is the whole cost. T-0526 built a third nav state for exactly this
+ * case — a mark saying the board could not find out, so that "nothing needs
+ * you" and "I could not read the store" stop drawing the same picture — and the
+ * client half was already correct. It simply had nothing to draw for half a
+ * minute.
+ *
+ * Every throw is answered, not only the tagged one. What a caller observes is
+ * the same either way — the board could not read this store back — and a route
+ * that answers only the failures it anticipated is the same route that hung
+ * here. Which failure it actually was goes to the log, where a maintainer reads
+ * it; `reason` names what the caller can act on.
+ *
+ * Returns the read, or null when it has already answered.
+ */
+function readStoreOrRefuse(res, read, what) {
+  try {
+    return read();
+  } catch (e) {
+    console.error(`${what} could not be read:`, e);
+    const stated = e && e.reason === STORE_READ_REASONS.STORE_UNREADABLE;
+    json(
+      res,
+      (stated && e.httpStatus) || 500,
+      {
+        error: stated ? e.message : `${what} could not be read; the board cannot say what is in it`,
+        reason: STORE_READ_REASONS.STORE_UNREADABLE,
+      },
+      { 'Cache-Control': 'no-store' }
+    );
+    return null;
+  }
+}
+
+// The one route by which something that is not this board hands briefboard a
+// structured item. Everything it does is in server/items.js; what lives here is
+// only the HTTP shape, so the boundary cannot grow a second validation or a
+// second store of its own.
+function handleSubmitItem(req, res) {
+  readJsonBody(req, (err, body) => {
+    try {
+      if (err) {
+        // readJsonBody() answers a sentence with no code, which on this route
+        // would leave the two commonest refusals — an unreadable body and one
+        // past MAX_BODY_BYTES — as the only ones a producer cannot branch on
+        // (T-0486). itemBodyRefusal() names them in the item vocabulary and
+        // changes neither the reader nor the cap.
+        const refusal = itemBodyRefusal(err);
+        json(
+          res,
+          refusal.httpStatus,
+          { error: refusal.message, reason: refusal.reason },
+          refusal.httpStatus === 413 ? { Connection: 'close' } : undefined
+        );
+        return;
+      }
+      // 201 for a fresh revision (a pair never seen before, or the same pair
+      // with different content — Track B, B-06 decision 3); 200 for a
+      // duplicate, which created nothing (decision 2). The boundary's own
+      // `duplicate` flag decides it, not a second check of the store here.
+      const answer = acceptItem(BACKLOG, body);
+      json(res, answer.duplicate ? 200 : 201, answer);
+    } catch (e) {
+      failRequest(res, e);
+    }
+  });
+}
+
+// ---------- the durable human decision (T-0509) ----------
+
+// The route to server/decisions.js, which until now was reachable from the CLI
+// alone — so a board could offer no decision control at all, because there was
+// nothing for it to POST to.
+//
+// It validates NOTHING of its own. buildDecisionRecord() is the one validator,
+// and it is called here only so the ORDER is right: it refuses an unnamed actor
+// before anything looks at the subject, and this call writes nothing, so a
+// refusal leaves the store untouched. THE ACTOR IS GIVEN AND NEVER INFERRED —
+// there is no os.userInfo(), no git config, no environment variable and no
+// default anywhere on this route.
+function handleRecordDecision(req, res) {
+  readJsonBody(req, (err, body) => {
+    try {
+      if (err) {
+        const status = err.httpStatus || 400;
+        json(res, status, { error: err.message }, status === 413 ? { Connection: 'close' } : undefined);
+        return;
+      }
+      const fields = {
+        actor: body.actor,
+        subject: body.subject,
+        type: body.type,
+        reason: body.reason,
+        context: body.context,
+      };
+      let probe;
+      try {
+        probe = buildDecisionRecord(fields);
+      } catch (e) {
+        if (e.reason === 'invalid-decision') {
+          json(res, 400, { error: e.message, reason: e.reason });
+          return;
+        }
+        throw e;
+      }
+      // A task id is this board's own namespace, so a decision about a task it
+      // does not have is a typo rather than a record — refused with the exit
+      // class the board already has for that (BOARD_EXITS), never a new one. An
+      // ITEM id is producer-assigned and opaque and is deliberately not checked:
+      // making the board's vocabulary a gate on the producer's is what the item
+      // contract already refuses to do. `tools/task.mjs decision-record` makes
+      // the same two checks in the same order.
+      if (probe.subject.kind === 'task' && !findTask(probe.subject.id)) {
+        json(res, 404, { error: `task ${probe.subject.id} not found`, reason: 'no-task' });
+        return;
+      }
+      const { file, record } = appendDecision(BACKLOG, fields);
+      json(res, 201, { ok: true, file: path.basename(file), decision: record });
+    } catch (e) {
+      failRequest(res, e);
+    }
+  });
+}
+
 // ---------- answering a session's questions (T-0085) ----------
 
 // Restarting resumes the session that asked, and which one that is follows from
@@ -1532,6 +2595,64 @@ function restartOptions(status, profile) {
   if (status === 'in_progress') return { kind: 'worker', isolate: true, profile };
   if (status === 'review') return { kind: 'orchestrator', profile };
   return { profile };
+}
+
+// The restart, guarded the way its siblings are (T-0393).
+//
+// /rework and /start refuse a dispatch whose `task/T-NNNN` branch is gone,
+// because prepareWorktree() would then create it afresh from HEAD and the
+// session would begin without the work it is there to continue — silently, and
+// unrecoverably. This restart is the same dispatch and did not carry the check:
+// the ORCHESTRATOR.md §7 sweep removes a worktree and deletes the branch in two
+// steps, and after it an answer with `restart` came back 200 / `started` on a
+// worker that had restarted from nothing.
+//
+// TWO THINGS THAT MUST NOT BE CONFLATED, and this is the whole of the fix. The
+// answer the person typed is CONTENT: it is already appended to the card by the
+// time this runs, and it is theirs. The restart is an ACTION on top of it. So
+// the guard refuses the action and leaves the content alone — failing the whole
+// request would lose a person's writing to protect them from a dispatch, which
+// is a worse trade than the defect. That is why the check is here, in the
+// `after` step, and not in guardWorkerDispatch(), which refuses before any write.
+//
+// Only the ISOLATED dispatch is guarded, and that is not a shortcut: the branch
+// is what a worktree would be created for. A briefing restart and the review
+// session run in the project directory, have no branch of their own, and would
+// be refused for a branch they never wanted.
+const NO_BRANCH_RESTART = 'the work to carry on is not here, and a restart would begin from HEAD without it';
+
+async function restartAfterAnswer(id, written) {
+  const options = restartOptions(written.status, written.profile);
+  if (options.isolate) {
+    // A rejection is not a verdict about the branch — inspect() rejects only on
+    // an id no route can produce — and swallowing it here rather than letting it
+    // reach applyNarrowWrite's catch is what keeps `session` in the answer: that
+    // catch drops the whole `after` result, so the caller would be told nothing
+    // about the dispatch at all.
+    const state = await gitOps.inspect(id).catch(() => ({ git: 'error' }));
+    if (branchIsGone(state, id)) {
+      return {
+        // The refusal half of the pair — `answered` above is the other, and
+        // neither is enough alone: a 200 that mentions only the write reads as
+        // success, and a refusal that mentions only itself reads as though
+        // nothing was saved.
+        //
+        // One class in two places for two readers — the UI reads `session`, which
+        // is where every other answer of this dispatch lands ('started',
+        // 'disabled', 'already-running'), and a machine caller reads `reason`,
+        // which is the class field of PROTOCOL §3.6 and BOARD_EXITS. Written from
+        // one constant so they cannot come to disagree.
+        session: 'no-branch',
+        reason: 'no-branch',
+        branch: BRANCH_PREFIX + id,
+        detail: `there is no ${BRANCH_PREFIX + id} branch: ${NO_BRANCH_RESTART}`,
+      };
+    }
+  }
+  // The restart undoes no write of its own (the answer is the person's text and
+  // is already saved), so `elsewhere` decides nothing here and is not carried
+  // into the answer: `session` is the whole of what this dispatch reports.
+  return { session: (await startSessionFor(id, options)).session };
 }
 
 // The only endpoint that writes description *text*, and it only ever APPENDS,
@@ -1559,6 +2680,7 @@ function handleAnswerTask(req, res, id) {
         throw badRequest('restart must be a boolean');
       }
       applyNarrowWrite(
+        req,
         res,
         id,
         ANSWER_STATUSES,
@@ -1572,16 +2694,17 @@ function handleAnswerTask(req, res, id) {
             throw e;
           }
           task.description = appendDescriptionSection(task.description, ANSWERS_SECTION, text);
-          return { ok: true, id, status: task.status, profile: task.profile };
+          // `answered` is the write said in its own field, on every answer and
+          // not only on the ones that refuse a restart (T-0393). A restart that
+          // is refused answers 200 like every other one here, and `ok` alone
+          // cannot tell "the text is on the card" from "the request was
+          // well-formed" — which is exactly the pair a caller has to read apart.
+          return { ok: true, answered: true, id, status: task.status, profile: task.profile };
         },
         // Not transactional with the write, like every other `after`: the answer
         // is saved and valuable on its own, so a session that will not start is
         // reported in the payload rather than undoing it.
-        body.restart === true
-          ? async (written) => ({
-              session: await startSessionFor(id, restartOptions(written.status, written.profile)),
-            })
-          : null
+        body.restart === true ? (written) => restartAfterAnswer(id, written) : null
       );
     } catch (e) {
       failRequest(res, e);
@@ -1590,7 +2713,9 @@ function handleAnswerTask(req, res, id) {
 }
 
 // ---------- server ----------
-const handleRequest = (req, res) => {
+// The routing itself. What Node is handed is handleRequest below, which is this
+// with the boundary of T-0552 around it.
+const routeRequest = (req, res) => {
   // Before routing, and on reads as well as writes: a rebound page reading the
   // backlog, a brief or a session log leaks the project just as surely as a
   // write changes it (T-0226).
@@ -1619,12 +2744,30 @@ const handleRequest = (req, res) => {
     const ui = readUiHtml();
     const etag = `W/"${ui.mtimeMs}-${ui.body.length}"`;
     if (req.headers['if-none-match'] === etag) {
-      res.writeHead(304, { ETag: etag });
+      // On the 304 too: a browser updates the stored response's headers from the
+      // ones a 304 carries, so a policy sent only with the body would be the
+      // policy of the first load and of no reload after it.
+      res.writeHead(304, { ETag: etag, 'Content-Security-Policy': ui.csp });
       res.end();
       return;
     }
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', ETag: etag });
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      ETag: etag,
+      'Content-Security-Policy': ui.csp,
+    });
     res.end(ui.body);
+    return;
+  }
+
+  if (['/api/storage', '/api/storage/alerts', '/api/storage/refresh', '/api/storage/cancel'].includes(url.pathname) ||
+      CLEANUP_ROUTES.has(url.pathname) || STORAGE_POLICY_ROUTES.has(url.pathname)) {
+    storageRequest(req, res, url.pathname);
+    return;
+  }
+
+  if (INSIGHTS_ROUTES.has(url.pathname)) {
+    insightsRequest(req, res, url);
     return;
   }
 
@@ -1688,7 +2831,7 @@ const handleRequest = (req, res) => {
     gitOps.inspect(gitMatch[1]).then(
       (state) => json(res, 200, { id: gitMatch[1], ...state }, { 'Cache-Control': 'no-store' }),
       (e) => failRequest(res, e)
-    );
+    ).catch((e) => answerUnhandledThrow(req, res, e));
     return;
   }
 
@@ -1698,6 +2841,25 @@ const handleRequest = (req, res) => {
     if (sessionMatch[2] === 'log') {
       const tail = sessionRunner.readLogTail(id);
       if (!tail.ok) {
+        // Three answers, because the three are three different facts and a
+        // reader has to be able to act on which one it got (T-0388). "There is
+        // no log" is 404 like the session that does not exist; "that path is not
+        // ours to serve" is a refusal — the session is known, its log was found
+        // to sit outside the directory this board writes session logs into, and
+        // nothing about the file is reported, not even whether it exists.
+        if (tail.reason === 'foreign-log') {
+          json(
+            res,
+            403,
+            {
+              error:
+                `the session record for ${id} names a log outside this project's session ` +
+                'directory; the board does not serve it',
+            },
+            { 'Cache-Control': 'no-store' }
+          );
+          return;
+        }
         const error =
           tail.reason === 'no-session'
             ? `no agent session is known for ${id}`
@@ -1775,6 +2937,92 @@ const handleRequest = (req, res) => {
     return;
   }
 
+  // The external item boundary. It reuses the two guards above rather than
+  // asking for an exemption from them: a producer that is a script sends neither
+  // Origin nor Referer and passes sameOrigin(), while a page in the user's
+  // browser always sends Origin and does not — which is the shape this boundary
+  // needs and the reason neither guard is touched (T-0485).
+  //
+  // The loopback check is this route's own, and it is not redundant with
+  // hostAllowed(): under a public bind (AGENTBOARD_HOST) that check is off for
+  // every request (T-0407), and an ingestion boundary reachable from the network
+  // is a wider trust boundary than this project has accepted. /api/shutdown is
+  // guarded the same way for the same reason.
+  if (url.pathname === '/api/item') {
+    // The read side (T-0489, B-05): READ-ONLY, and it reuses the write route's
+    // own loopback guard rather than asking for an exemption. sameOrigin() is
+    // deliberately not repeated here — it defends against a browser page making
+    // a request that CHANGES something on the caller's behalf (CSRF), and a GET
+    // changes nothing; the response itself is unreadable to a cross-origin page
+    // regardless, because the browser's own same-origin policy blocks a script
+    // on another origin from reading what fetch() returns. /api/board and
+    // /api/sessions are GETs with the same shape and carry no sameOrigin() check
+    // for the same reason. What still applies is hostAllowed() above (every
+    // request) and the loopback check right below, for the same reason the POST
+    // guards it: a public bind must not turn this into a network-readable feed.
+    if (req.method === 'GET') {
+      if (!isLoopbackRemote(req)) {
+        json(res, 403, { error: 'items are only served to a loopback address' });
+        return;
+      }
+      // A store that was never written is not this case: readItems() answers an
+      // empty list for ENOENT, and that 200 is what lets a Kanban-only project
+      // see nothing new anywhere (acceptance gate U2).
+      const read = readStoreOrRefuse(res, () => readItems(BACKLOG), 'the item store');
+      if (!read) return;
+      json(res, 200, { items: read.items, unreadable: read.unreadable }, { 'Cache-Control': 'no-store' });
+      return;
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { error: 'method not allowed' });
+      return;
+    }
+    if (!sameOrigin(req)) {
+      json(res, 403, { error: 'cross-origin request rejected' });
+      return;
+    }
+    if (!isLoopbackRemote(req)) {
+      json(res, 403, { error: 'items are only accepted from a loopback address' });
+      return;
+    }
+    if (!jsonContentType(res, req)) return;
+    handleSubmitItem(req, res);
+    return;
+  }
+
+  // The durable human decision (T-0509), guarded exactly the way /api/item above
+  // is and asking for no exemption from any of it: the same loopback check on
+  // both methods, sameOrigin() on the write alone — a GET changes nothing, and
+  // the reasoning written above the item read route applies here unchanged — and
+  // the content type checked before a byte of the body is read.
+  if (url.pathname === '/api/decision') {
+    if (req.method === 'GET') {
+      if (!isLoopbackRemote(req)) {
+        json(res, 403, { error: 'decisions are only served to a loopback address' });
+        return;
+      }
+      const read = readStoreOrRefuse(res, () => readDecisions(BACKLOG), 'the decision store');
+      if (!read) return;
+      json(res, 200, { decisions: read.decisions, unreadable: read.unreadable }, { 'Cache-Control': 'no-store' });
+      return;
+    }
+    if (req.method !== 'POST') {
+      json(res, 405, { error: 'method not allowed' });
+      return;
+    }
+    if (!sameOrigin(req)) {
+      json(res, 403, { error: 'cross-origin request rejected' });
+      return;
+    }
+    if (!isLoopbackRemote(req)) {
+      json(res, 403, { error: 'decisions are only accepted from a loopback address' });
+      return;
+    }
+    if (!jsonContentType(res, req)) return;
+    handleRecordDecision(req, res);
+    return;
+  }
+
   const actionMatch = url.pathname.match(TASK_ACTION_RE);
   if (actionMatch) {
     if (req.method !== 'POST') {
@@ -1796,7 +3044,7 @@ const handleRequest = (req, res) => {
 
   // The board's own exit button (T-0082). Two guards, not one: sameOrigin()
   // stops a page in the user's browser, and the loopback check stops the network
-  // — under a public bind (HOST/AGENTBOARD_HOST) a curl from any machine would
+  // — under a public bind (AGENTBOARD_HOST) a curl from any machine would
   // otherwise kill someone else's board.
   if (url.pathname === '/api/shutdown') {
     if (req.method !== 'POST') {
@@ -1842,6 +3090,70 @@ const handleRequest = (req, res) => {
   res.end('not found');
 };
 
+// ---------- the request boundary (T-0552) ----------
+//
+// A synchronous throw out of the routing above used to write NO response at
+// all. `process.on('uncaughtException')` below only logged it, and the socket
+// then sat until Node gave up on the request — requestTimeout (20 s, set in
+// createBoardServer) enforced on connectionsCheckingInterval's 30 s sweep, so
+// anywhere in 20–50 s — at which point the clientError handler wrote an
+// `HTTP/1.1 400 Bad Request` with a ZERO-LENGTH body. Measured against a stock
+// http.Server carrying this file's two settings and a handler that throws, with
+// the sweep shortened to 250 ms: `status 400 | body 0 bytes | waited 20079 ms`.
+// A real board with an unreadable doc/items.md took 28533 ms (T-0548), of which
+// the failing read was under a millisecond.
+//
+// T-0548's fix was per-route; this mechanism is not, so this is the last resort
+// under all of them. It is a BOUNDARY and not a router: it decides nothing
+// about any route, and answers only what is still answerable — which is what
+// `res` already knows.
+const UNHANDLED_THROW_ANSWER =
+  'the board hit an unexpected error while handling this request; the server log says what it was';
+
+function answerUnhandledThrow(req, res, err) {
+  // The full diagnostic goes here and only here. What crosses the boundary is a
+  // sentence and a status: the message, the stack and the path belong to this
+  // process, and a caller who cannot act on them has no business reading them.
+  // The route is not given a refusal code either — doc/producer-contract.md's
+  // sets are refusals a producer can REPAIR, and an unanticipated throw is not
+  // one of them (the same reasoning that gave T-0548 a set of its own rather
+  // than a borrowed member of theirs).
+  console.error(`unhandled throw while answering ${req.method} ${req.url}:`, err);
+  try {
+    if (res.writableEnded) return; // complete already; the throw came after it
+    // A response has BEGUN. /events and the shutdown stream have written their
+    // headers before doing anything else, and the status line they sent is
+    // spent: it cannot be corrected, and a writeHead here would throw
+    // ERR_HTTP_HEADERS_SENT *inside the error handler*, turning a recoverable
+    // stream into a second and worse failure. So the stream is ended — the one
+    // thing its reader can see and act on — and no second status is written.
+    if (res.headersSent) {
+      res.end();
+      return;
+    }
+    // Nothing has gone out, so this is a whole answer. Connection: close for
+    // the reason the 413 in handleCreateTask closes: a throw can happen while
+    // the client is still sending, and a body left unread would be parsed as
+    // the next request on a kept-alive connection.
+    json(res, 500, { error: UNHANDLED_THROW_ANSWER }, { 'Cache-Control': 'no-store', Connection: 'close' });
+  } catch (e) {
+    // Only a socket already broken under the response reaches here. There is
+    // nothing left to answer with, so the connection goes — rather than a
+    // second throw leaving the request unanswered, which is the very thing this
+    // exists to stop.
+    console.error('the request boundary could not answer; dropping the connection:', e);
+    res.destroy();
+  }
+}
+
+const handleRequest = (req, res) => {
+  try {
+    routeRequest(req, res);
+  } catch (err) {
+    answerUnhandledThrow(req, res, err);
+  }
+};
+
 // A public bind holds localhost with extra sockets of its own (T-0133), and one
 // of them answering differently from the main socket would be a worse bug than
 // the one it prevents — so every listening socket is built here.
@@ -1885,11 +3197,21 @@ function createBoardServer() {
 
 const server = createBoardServer();
 
-// Defence in depth over the point fixes above: an unanticipated throw in the
-// synchronous request handler would otherwise kill the process — and every
-// connected client — over a single bad request.
+// Defence in depth UNDER the request boundary above, for what that boundary
+// cannot see: an asynchronous rejection in a route's `.then`, a throw from a
+// timer or a stream callback. Any of them would otherwise kill the process —
+// and every connected client with it — over a single bad request.
+//
+// The sentence it prints was false and is the other half of T-0552. It read
+// "request handler kept running", which is true of the PROCESS and was false of
+// the REQUEST: nothing had answered it, and nothing would for 20–50 s. A
+// synchronous throw out of routing is now answered at the boundary and never
+// reaches here, so what does reach here belongs either to no request at all or
+// to one this handler cannot reach — and in the second case the client is still
+// waiting, which is what the line now says rather than denies. Measured for the
+// asynchronous half, and the reason it is not overclaimed here: T-0553.
 process.on('uncaughtException', (err) => {
-  console.error('uncaughtException (request handler kept running):', err);
+  console.error('uncaughtException (the PROCESS kept running; a request may have been left unanswered):', err);
 });
 
 // How long the exit-button path gives open sockets to go away. A board that was
@@ -1916,6 +3238,9 @@ function stopBoard(code, drain) {
   if (shuttingDown) return;
   shuttingDown = true;
   watchdog.stop();
+  storage.stop();
+  storageHistory.stop();
+  storageCleanup.stop();
   // Before anything that can take time: from here on this board is going, and a
   // trace outliving the decision is the one thing that would make a reader
   // announce a board nobody can reach (T-0186).
@@ -1942,7 +3267,11 @@ function stopBoard(code, drain) {
 process.on('SIGINT', () => stopBoard(130, false));
 process.on('SIGTERM', () => stopBoard(0, false));
 
-watchDir(DOC_DIR, onDocEvent);
+// Supervised like the brief watcher, and it is the half that had nothing at
+// all: this handle was discarded on the line that made it, so a doc/ watcher
+// that died could not even be closed, let alone replaced — and no doc/ event
+// meant no ensureBriefWatch() either, taking both watchers down together.
+supervisedWatch(DOC_DIR, onDocEvent, { onReattach: onDocEvent });
 ensureBriefWatch();
 
 // Read the backlog once before serving, so the first change already has a
@@ -1961,6 +3290,7 @@ watchdog.schedule();
 listenWithFallback(server, HOST, PORTS, { createServer: createBoardServer }).then(
   (addr) => {
     listeners = [server, ...addr.loopbackServers];
+    storageCleanup.start();
     // The mark other processes read (T-0186), written before the first line of
     // the banner: from here the board is reachable, and until the file is there
     // nothing outside can tell. Swept first, so a board killed hard leaves at
@@ -1977,6 +3307,9 @@ listenWithFallback(server, HOST, PORTS, { createServer: createBoardServer }).the
       // Said out loud rather than swallowed: a board with no trace is invisible
       // to `task.mjs archive` and to anything else that asks.
       console.warn(`WARNING: could not write the board trace: ${e.message}`);
+    }
+    if (isLoopbackHost(HOST)) {
+      void refreshStoragePolicy().then(() => { if (storage.snapshot().configured) storage.start(); });
     }
     // Every port here is the one actually bound: with the fallback in play the
     // requested port is routinely not the one serving.
@@ -2010,6 +3343,28 @@ listenWithFallback(server, HOST, PORTS, { createServer: createBoardServer }).the
         ? `watchdog:   on (git asked at most every ${watchdog.intervalMs}ms, three calls)`
         : `watchdog:   off (${WATCHDOG_INTERVAL_ENV}=off)`
     );
+    // Printed only when there is something to print. Every other line above
+    // reports a feature the board has either way; this one reports a layer that
+    // is absent unless configured, and an `off (...)` line for it would put a
+    // permanent notice about an unbuilt feature in front of every board that
+    // will never want one. Nothing is called here either — the line says what is
+    // configured, not whether it answers, because a probe at start-up is a
+    // request a board with no caller has no business making.
+    if (model.configured) {
+      console.log(
+        `model:      ${model.model} at ${model.baseUrl} ` +
+          `(one call may take ${model.timeoutMs}ms; nothing calls it yet)`
+      );
+    }
+    // Printed before the exposure warning below and never together with it: this
+    // one says the board stayed on loopback, that one says it did not.
+    if (HOST_IGNORED) {
+      console.log(
+        `note:       HOST=${HOST_IGNORED} is set and briefboard does not read it — a name the ` +
+          'environment sets for other reasons must not move the board off loopback. ' +
+          `The board is on ${HOST}; set AGENTBOARD_HOST if you meant to bind elsewhere.`
+      );
+    }
     if (!isLoopbackHost(HOST)) {
       console.warn(
         `WARNING: bound to non-loopback host ${HOST} — the board and its writing ` +

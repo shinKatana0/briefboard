@@ -106,10 +106,11 @@ function firstLogLine(logPath) {
   return end === -1 ? '' : text.slice(0, end).trim();
 }
 
-function onlyLogText(project) {
+function onlyLogText(project, { allowMissing = false } = {}) {
   const dir = path.join(project, '.briefboard', 'sessions');
   // Logs only: registry.json shares the directory with them (T-0102).
   const files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.log')) : [];
+  if (allowMissing && files.length === 0) return null;
   assert.strictEqual(files.length, 1, 'exactly one session log');
   return readLog(path.join(dir, files[0]));
 }
@@ -117,7 +118,10 @@ function onlyLogText(project) {
 // The refusal is written through a stream, so it reaches the file after
 // startSession has already resolved.
 async function awaitLogMatch(project, re) {
-  await waitFor(() => re.test(onlyLogText(project)), `${re} in the session log`);
+  await waitFor(() => {
+    const text = onlyLogText(project, { allowMissing: true });
+    return text !== null && re.test(text);
+  }, `${re} in the session log`);
   return onlyLogText(project);
 }
 
@@ -457,6 +461,21 @@ describe('an isolated session writes task data to the shared checkout', () => {
 // ---------- refusals ----------
 
 describe('an isolation failure refuses the session instead of falling back to the shared checkout', () => {
+  it('waits for the first refusal log and rejects duplicate session logs', async () => {
+    const project = makeDir();
+    const dir = path.join(project, '.briefboard', 'sessions');
+    fs.mkdirSync(dir, { recursive: true });
+    const match = /isolation failed \(no-git\)/;
+    const message = 'isolation failed (no-git)\n';
+
+    const pending = awaitLogMatch(project, match);
+    fs.writeFileSync(path.join(dir, 'first.log'), message);
+    assert.strictEqual(await pending, message);
+
+    fs.writeFileSync(path.join(dir, 'second.log'), message);
+    await assert.rejects(awaitLogMatch(project, match), /exactly one session log/);
+  });
+
   it('a project that is not a git repository → reason "not-a-repo"', async () => {
     const project = makeDir();
     const runner = makeRunner({ project, command: PRINT_CWD });

@@ -13,6 +13,22 @@
 // directory still goes. The holder of a session's project directory is therefore
 // the session's own process, through its cwd, and never the log it writes.
 //
+// AND ONE HOLDER THAT IS NOT OURS (T-0410, remeasured here 2026-08-27, same
+// machine). "An open file handle inside it holds nothing" is true of handles
+// LIBUV opened, which is every handle this project has. A reader that is not
+// node — a scanner following a new file — opens without FILE_SHARE_DELETE, and
+// then the file cannot go, so the directory cannot either: the removal fails
+// EPERM naming the DIRECTORY, indistinguishable from the cwd case above. Probed
+// on home/boards/1.json, `fs.rmSync(boards, {recursive:true, force:true})`:
+//   node fd open on the file inside                    REMOVED
+//   another node process with an fd open on it         REMOVED
+//   fs.opendirSync / fs.watch on the directory         REMOVED
+//   a live process whose cwd is the PARENT             REMOVED
+//   a live process whose cwd IS the directory          EPERM on the directory
+//   a non-libuv reader of the file, share=read only    EPERM on the directory
+// So a removal failing this way says nothing about a handle leaked by us, and
+// the two rows that reproduce it are the two this project never does.
+//
 // FOR HOW LONG. The cwd outlives the process. Timing kill-then-remove cycles,
 // with the clock started the moment `process.kill(pid, 0)` first answers ESRCH:
 //   idle:                    n=60, held in 60 of 60, p50 16 ms, p95 28 ms, max 39 ms
@@ -116,4 +132,40 @@ async function removeTree(dir, { budgetMs = RM_BUDGET_MS, rm = rmOnce } = {}) {
   }
 }
 
-module.exports = { removeTree, RM_BUDGET_MS, RM_POLL_MS, TRANSIENT_RM_CODES };
+/**
+ * Removes `dir` if the operating system lets it go now, and REPORTS rather than
+ * throws when it does not. For a hook that resets the ground between tests,
+ * where a throw fails a test whose assertions all passed (T-0410).
+ *
+ * ONE ATTEMPT, and that is the difference from removeTree above. removeTree runs
+ * at the end of a file, where the directory really has to be gone and where
+ * there is time to wait a holder out; this one runs BETWEEN tests, where the
+ * directory does not have to be gone at all — only empty enough for the next
+ * test — and where waiting would put a holder's whole lifetime inside the run.
+ *
+ * WHY THIS DOES NOT FORGIVE A LEAK. The directory a hook like this gives up on
+ * is still removed by removeTree at the end of the file, on its budget, and that
+ * one still throws. So something genuinely holding a directory fails the file
+ * exactly as before; what stops failing it is a holder that was gone a moment
+ * later, which is the only kind this ever saw.
+ *
+ * The line on stderr is NOT that guard and must not be read as one — a green
+ * file's stderr is not printed, so nobody sees it on the run where it happens.
+ * It is there for the run where something else went wrong in the same file: the
+ * runner prints a failing file's own stderr, and a removal that had already been
+ * blocked is worth knowing about at that moment.
+ */
+function removeOrReport(dir, { rm = rmOnce, warn = (m) => process.stderr.write(`${m}\n`) } = {}) {
+  try {
+    rm(dir);
+    return true;
+  } catch (e) {
+    warn(
+      `cleanup: ${dir} could not be removed between tests (${e.code}); ` +
+        'the end of this file has to remove it and will fail if it still cannot'
+    );
+    return false;
+  }
+}
+
+module.exports = { removeTree, removeOrReport, RM_BUDGET_MS, RM_POLL_MS, TRANSIENT_RM_CODES };
