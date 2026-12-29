@@ -2,8 +2,9 @@
 
 # Working with your agents
 
-For tasks, start in a trusted Git project with a first commit. Follow the
-[installation steps](start.en.md) and commit the board files before starting
+For the examples below, run `npx briefboard` and choose **Agents**. Pick a worker and a reviewer or **I’ll review the change**. Confirm **Save and enable** after checking both roles. Existing roles are replaced. Set up login in each tool first. The terminal presets below are alternatives for scripts.
+
+Follow the [installation steps](start.en.md) and commit the board files before starting
 a worker. For direct Codex observation alone, skip ahead to [example 4](#4-observe-codex-without-a-board-in-your-repository).
 
 ## Which connection do I need?
@@ -48,8 +49,8 @@ the brief, drag the card from Open to Cancelled. Check Git changes separately.
 
 ## 2. Ask Codex to check Claude Code's changes
 
-Use `npx briefboard agents --worker claude --reviewer codex --save`.
-Start the board with saved roles and let Claude work on the brief from example 1.
+In **Agents**, select Claude Code for work and Codex CLI for review.
+Save and enable the roles, then let Claude work on the brief from example 1.
 In Review, choose **Start the review session**. Read Codex's findings in the log
 and verify the example yourself. If the output is missing, use **Send back for rework**
 to continue on the worker's branch. This starts another run. Otherwise inspect the

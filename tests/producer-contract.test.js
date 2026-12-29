@@ -543,10 +543,11 @@ describe('the document ships (T-0492)', () => {
 // -----------------------------------------------------------------------
 
 describe('all three READMEs point at the contract (T-0492)', () => {
-  for (const readme of ['README.md', 'README.ru.md', 'README.ja.md']) {
+  for (const readme of ['README.md', 'doc/locales/README.ru.md', 'doc/locales/README.ja.md']) {
     it(`${readme} links to doc/producer-contract.md`, () => {
       const text = fs.readFileSync(path.join(ROOT, readme), 'utf8');
-      assert.match(text, /\[doc\/producer-contract\.md\]\(doc\/producer-contract\.md\)/);
+      const target = path.relative(path.dirname(readme), 'doc/producer-contract.md').split(path.sep).join('/');
+      assert.ok(text.includes(`[doc/producer-contract.md](${target})`), readme);
     });
   }
 

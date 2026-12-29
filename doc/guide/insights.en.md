@@ -8,6 +8,12 @@ rework. Collection starts off. Activate only directories you control.
 need separate hooks. [Managed run declarations](../insights-managed-attribution.md)
 describe roles and providers. Neither feature verifies your provider account.
 
+## Check the active source
+
+On a board launched with `npx briefboard`, open **Insights**. Compare the latest event from the board with the latest Codex hook event for this project. Check the report period and project filter before concluding that events are missing.
+
+The optional hook check looks for standard entries in `~/.codex/hooks.json`. Approve both commands in Codex yourself. Start a new session in the enrolled root, finish it and refresh the report. Finding entries alone cannot establish trust or prove delivery. For Claude Code and Kimi, check runs started from the board.
+
 ## Enroll a project
 
 From an authorized project directory, run:

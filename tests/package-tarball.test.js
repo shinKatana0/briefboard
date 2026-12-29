@@ -22,9 +22,8 @@ const { skipOutsideExport } = require('./helpers/public-tree.js');
 const ROOT = path.join(__dirname, '..');
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 
-// Always in the tarball whatever `files` says, by npm's own rule. The READMEs are
-// here on purpose: the translations ship because of this and not because the
-// allowlist mentions them (T-0212). The `main` file is on the same list and is
+// npm includes the root README regardless of the allowlist.
+// The `main` file is on the same list and is
 // deliberately absent from this one — measured on npm 11: pointing `main` at
 // tools/test-run.mjs packs it, allowlist or not, which is one real way a dev-only
 // file can slip into a release and the first assertion below is what would say so.
@@ -36,13 +35,8 @@ const ALWAYS_PACKED = [/^package\.json$/, /^README/, /^LICEN[SC]E/];
 // RELEASING.md — so in the public tree it is skipped with a reason the reporter
 // prints, rather than passing over two paths that cannot be packed because they
 // do not exist.
-// T-0492: the external producer contract is the one path under `doc/` that is
-// deliberately shipped — it is added to `files` on purpose, precisely so a
-// producer outside this repository can read it without this repository's
-// private tree. Named here rather than loosening the `doc/` rule itself,
-// which stays a blanket refusal for everything else under it (the backlog,
-// its archive, the briefs, the track plan).
-const SHIPPED_EXCEPTIONS = ['doc/producer-contract.md'];
+// Allow only these public documents under doc/. The task ledger stays private.
+const SHIPPED_EXCEPTIONS = ['doc/producer-contract.md', 'doc/locales/README.ru.md', 'doc/locales/README.ja.md'];
 
 const FORBIDDEN = {
   'the maintainer\'s files': {
@@ -114,13 +108,15 @@ describe('the published tarball carries the allowlist and nothing else (T-0239)'
     });
   }
 
-  it('the translated READMEs ship although the allowlist omits them', () => {
-    for (const readme of ['README.md', 'README.ru.md', 'README.ja.md']) {
+  it('the translations ship separately and English is the sole root README', () => {
+    for (const readme of ['README.md', 'doc/locales/README.ru.md', 'doc/locales/README.ja.md']) {
       assert.ok(packed.includes(readme), `${readme} must be in the tarball`);
     }
-    // If npm ever stops including README* the translations vanish silently, and
-    // adding them to `files` would then be the fix — this is what would say so.
-    assert.ok(!pkg.files.includes('README.ru.md'), 'they ship by npm\'s README rule, not by the allowlist');
+    assert.deepStrictEqual(packed.filter(f => /^readme[^/]*$/i.test(f)), ['README.md']);
+    assert.ok(!pkg.files.includes('README.ru.md'), 'root translations compete for npm display');
+    for (const locale of ['doc/locales/README.ru.md', 'doc/locales/README.ja.md']) {
+      assert.ok(pkg.files.includes(locale), locale);
+    }
   });
 
   it('everything `briefboard init` copies into a project is in there', () => {

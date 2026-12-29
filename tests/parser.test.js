@@ -1718,7 +1718,7 @@ describe('awaitsAnswer() (T-0083)', () => {
   // prompt, so the prompt is what has to carry it - in every README, since each
   // one is copied by someone who reads only that language.
   it('the worker prompt in all three READMEs tells the session to ask instead of guessing', () => {
-    for (const file of ['README.md', 'README.ru.md', 'README.ja.md']) {
+    for (const file of ['README.md', 'doc/locales/README.ru.md', 'doc/locales/README.ja.md']) {
       const text = fs.readFileSync(path.join(__dirname, '..', file), 'utf8').replace(/\r\n/g, '\n');
       const prompt = /BRIEFBOARD_WORKER_CMD='[\s\S]*?'\s*\\\n\s*node server\/server\.js/.exec(text);
       assert.ok(prompt, `${file} must ship a ready-to-copy BRIEFBOARD_WORKER_CMD`);

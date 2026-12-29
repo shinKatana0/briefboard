@@ -1,6 +1,6 @@
 # BriefBoard
 
-English · [Русский](https://github.com/shinKatana0/briefboard/blob/main/README.ru.md) · [日本語](https://github.com/shinKatana0/briefboard/blob/main/README.ja.md)
+English · [Русский](https://github.com/shinKatana0/briefboard/blob/main/doc/locales/README.ru.md) · [日本語](https://github.com/shinKatana0/briefboard/blob/main/doc/locales/README.ja.md)
 
 **A local board for managing AI coding agents in your Git project.** Give Claude Code a task, ask Codex CLI or Kimi CLI to review the branch, and decide what to merge. The brief and the work stay linked when you close the terminal.
 
@@ -8,39 +8,34 @@ English · [Русский](https://github.com/shinKatana0/briefboard/blob/main/
 
 ## Try it in an existing project
 
-Use a trusted Git repository with a first commit, Node.js 21+ (prefer 22 or 24), npm and a browser. Start on a clean branch. Add `.briefboard/` to the root `.gitignore` yourself so local logs stay out of Git.
+In a trusted Git project, use Node.js 21+ (prefer 22 or 24), npm and a browser. Start on a clean branch. No agent or BriefBoard account is required.
 
 ```sh
-npx briefboard init
+npx briefboard
+```
+
+Open the local URL printed in your terminal. Choose **New task** to create a card. Press Ctrl+C to stop the board and repeat the same command to return.
+
+On first launch BriefBoard adds board files at the Git root, even if you start in a subfolder. Review the changes before committing. Add `.briefboard/` to the root `.gitignore` yourself before staging anything. Check from the root in another terminal if you plan to share your work.
+
+```sh
 git check-ignore .briefboard/installed.json
 git ls-files .briefboard/
 ```
 
-Expect the manifest path from `git check-ignore` and **no files** from `git ls-files`. Resolve any tracked local files before sharing. Inspect the changes, including additions to `AGENTS.md` and `CLAUDE.md`. Commit only the board files you intend to share.
-
-```sh
-npx briefboard serve
-```
-
-Open the local URL printed in your terminal. Choose **New task**, enter “Add a usage example to the README” and drag the card to **Open**. No agent or BriefBoard account is required. Stop with Ctrl+C and run the same command to return.
+The first check should print the manifest path and the second should list no files. Resolve any tracked local files before sharing. Make a first commit before running a worker. Its separate checkout starts with committed files.
 
 ## Give one agent the change and another the review
 
-Stop the board first. Install and sign in to your chosen CLIs separately. On Windows the presets need native executables outside the project. Detection only checks availability. Saving roles makes no model calls.
+Claude Code implements. Codex reviews. You decide what to merge.
 
-```sh
-npx briefboard agents
-npx briefboard agents --worker claude --reviewer codex --save
-npx briefboard serve --agents
-```
+Install and sign in to each CLI separately. Open **Agents**, select a worker and a reviewer, then choose **Save and enable**. Codex CLI, Claude Code and Kimi CLI can take either role. For one agent, choose **I’ll review the change**. Detection checks the executable path only. Saving makes no model call. Starting a session may send code to a provider and incur charges.
 
-Use `kimi` for either role, or save just a worker and review the change yourself. Starting a session can send code to a provider and incur charges.
+1. Choose **New task**, enter “Add a usage example” and choose **Create and write brief**. Describe the result and list one acceptance criterion per line. Try “The README shows one command and its expected output”. Add constraints if needed.
+2. Choose **Preview**, then **Save and move to Open**. Read the brief and choose **Approve and mark Ready**. Resolve any blocking dependencies first. No model is needed.
+3. Choose **Start work** and confirm. Follow the log. In **Review**, start the reviewer or inspect the diff yourself. Test the change and send it back if needed. Merge it yourself before choosing **Accept**.
 
-1. [Write a short brief and mark the task Ready to work](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/start.en.md). Give the worker a checkable goal, such as adding a command and its expected output to the README.
-2. Move the ready card to **In Progress** and confirm. Follow the session log as the worker edits its own Git worktree.
-3. In **Review**, start the reviewer and read its findings in the log. Check the diff, run your tests and send the task back if needed. You merge the branch and choose **Accept**.
-
-[Six workflows](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/workflows.en.md) · [See the board in light and dark themes](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/gallery.md)
+[First task, agent setup and manual review](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/start.en.md) · [Six workflows](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/workflows.en.md) · [See the board in light and dark themes](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/gallery.md)
 
 ## When several tasks are running
 

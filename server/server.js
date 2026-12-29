@@ -32,6 +32,7 @@
  *                                    optionally starting a briefing session
  *   /api/task/T-0007/backlog (POST) → narrow open -> backlog transition, stopping
  *                                    a briefing session that is still running
+ *   /api/task/T-0007/brief-draft (POST) → preview, save or approve a first brief locally
  *   /api/task/T-0007/briefing (POST) → starts a briefing session on a task that
  *                                    is ALREADY in open; changes no status
  *   /api/task/T-0007/start  (POST) → narrow ready -> in_progress transition,
@@ -129,6 +130,14 @@ const { windowsCleanupAuthority, inspectWindowsCleanupAuthority } = require('./w
 
 
 const ROOT = path.resolve(__dirname, '..');
+const packageVersion = (() => {
+  try {
+    if (!fs.existsSync(path.join(ROOT, 'bin', 'briefboard-init.mjs'))) return null;
+    const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+    if (pkg.name === 'briefboard' && /^[0-9]+[.][0-9]+[.][0-9]+$/.test(pkg.version)) return pkg.version;
+  } catch { /* A copied board can run without package metadata. */ }
+  return null;
+})();
 // AGENTBOARD_ROOT lets a single installation serve any project:
 //   AGENTBOARD_ROOT=/path/to/project node ~/tools/briefboard/server/server.js
 const PROJECT = process.env.AGENTBOARD_ROOT ? path.resolve(process.env.AGENTBOARD_ROOT) : ROOT;
@@ -249,8 +258,8 @@ const MAX_DESCRIPTION_LEN = 4000;
 
 // ---------- agent sessions (T-0076, T-0084) ----------
 // Opt-in per kind: with neither command set nothing is ever spawned. Both are
-// read from the environment here and only here — no request can supply, extend
-// or override them.
+// read from the environment here. The packaged first launch can separately
+// opt into fixed local presets. Browser requests never contain commands.
 // Two variables configure the review session and the newer one wins; which is
 // decided inside sessions.js and asked for here, so the board and the runner can
 // never answer differently about whether that session exists (T-0305).
@@ -300,6 +309,10 @@ const sessionRunner = createSessionRunner({
     watchdog.schedule();
   },
 });
+
+const agentCenter = require('./agent-presets').createAgentCenter(
+  PROJECT, sessionRunner, isLoopbackHost(HOST) && process.env.BRIEFBOARD_SETUP_UI === '1'
+);
 
 // Reading git state and removing a worktree (T-0148). Bound to the project once,
 // like everything else here: no request supplies a path or a branch name.
@@ -1076,9 +1089,8 @@ function boardTasks(text) {
     return entry;
   });
 }
-// Static for the process's lifetime (session commands, bind address and project
-// name are read once at start-up), so it is serialized alongside the parsed
-// board. The two session kinds are reported apart because the board's drop
+// Changing role presets invalidates the board metadata. The two session
+// kinds are reported apart because the board's drop
 // confirmation has to say whether an agent will actually be started (T-0084).
 function boardMeta() {
   return {
@@ -1289,6 +1301,34 @@ function ownerStorageRequest(req) {
   return isLoopbackHost(HOST) && isLoopbackRemote(req) && isLoopbackHost(name) && !proxy &&
     (value[2] ? Number(value[2]) : HTTP_DEFAULT_PORT) === server.address()?.port &&
     sameOrigin(req) && !['cross-site', 'same-site'].includes(req.headers['sec-fetch-site']);
+}
+
+function agentRequest(req, res, url) {
+  const headers = { 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' };
+  const problem = (code, error) => json(res, code, { error }, headers);
+  if (!ownerStorageRequest(req)) return problem(403, 'local');
+  if (url.search) return problem(400, 'invalid');
+  if (req.method === 'GET') {
+    require('./insights').getEnrollment(PROJECT).then(Boolean, () => null).then(enrolled => {
+      json(res, 200, { ...agentCenter.snapshot(), enrolled }, headers);
+    }).catch(() => problem(409, 'settings'));
+    return;
+  }
+  if (req.method !== 'POST') return problem(405, 'invalid');
+  if (req.headers.origin !== 'http://' + req.headers.host ||
+      req.headers['x-briefboard-action'] !== 'agent-presets') return problem(403, 'local');
+  if (!/^application\/json(?:;|$)/i.test(req.headers['content-type'] || '')) return problem(415, 'invalid');
+  readJsonBody(req, (err, body) => {
+    if (err) return problem(err.httpStatus || 400, 'invalid');
+    agentCenter.update(body).then(error => {
+      if (error) return problem(error === 'readOnly' ? 403 : error === 'invalid' ? 400 : 409, error);
+      // A metadata-only update needs a fresh snapshot in all tabs. A task
+      // delta with the old version would be ignored by an up-to-date client.
+      briefEpoch++;
+      for (const client of clients) client.write('data: changed\n\n');
+      json(res, 200, { ok: true }, headers);
+    }).catch(() => problem(409, 'settings'));
+  });
 }
 
 function insightsRequest(req, res, url) {
@@ -2087,6 +2127,116 @@ function startSessionOnTask(req, res, id, { from, kind, conflict, onStarted }) {
     .catch((e) => answerUnhandledThrow(req, res, e));
 }
 
+// Manual briefs share the CLI's backlog lock and file naming rules. The board
+// only creates the first one. A saved file always survives a failed link write.
+function briefConflict(reason) {
+  throw Object.assign(new Error('Cannot prepare this brief. Check the task and try again.'), { httpStatus: 409, reason });
+}
+
+function briefPaths() {
+  for (const dir of [DOC_DIR, BRIEF_DIR]) {
+    const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) briefConflict('unsafe-folder');
+  }
+  for (const file of [BACKLOG, ARCHIVE, BACKLOG + '.lock']) {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (stat && (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1)) briefConflict('unsafe-folder');
+  }
+}
+
+function manualBrief(task, body) {
+  const clean = (key, max) => {
+    const value = body[key];
+    if (typeof value !== 'string' || value.length > max || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value)) {
+      throw badRequest('Invalid brief fields');
+    }
+    return value.trim();
+  };
+  const outcome = clean('outcome', 2000).replace(/\s+/g, ' ');
+  const scope = clean('scope', 1000).replace(/\s+/g, ' ');
+  const checks = clean('criteria', 3000).split(/\r\n?|\n/).map(x => x.trim()).filter(Boolean);
+  if (!outcome || !checks.length || checks.length > 50) throw badRequest('Enter an outcome and 1–50 checks');
+  const heading = task.id + '-01 · ' + task.title;
+  const text = '# ' + heading + '\n\n## Context\n' + task.title +
+    '\n\n## Solution\n' + outcome + '\n\n## Scope\n' + (scope || '—') +
+    '\n\n## Acceptance criteria\n' + checks.map(x => '- [ ] ' + x).join('\n') + '\n';
+  if (extractCriteria(text).length !== checks.length) throw badRequest('Check the brief headings');
+  return text;
+}
+
+function briefStep(task, body, tasks) {
+  const action = body.action;
+  const saving = action === 'save';
+  const creating = saving || action === 'preview';
+  const id = task.id;
+  const briefId = id + '-01';
+  if (!['backlog', 'open'].includes(task.status)) briefConflict('bad-status');
+  if (sessionRunner.get(id)?.status === 'running') briefConflict('already-running');
+  const file = findBriefFile(BRIEF_DIR, briefId);
+  let text;
+  if (creating) {
+    if (task.briefs.length || file) briefConflict('brief-exists');
+    text = manualBrief(task, body);
+  } else {
+    if (task.status !== 'open' || task.briefs.length !== 1 || task.briefs[0] !== briefId || !file) {
+      briefConflict('changed');
+    }
+    const meta = fs.lstatSync(file);
+    if (!meta.isFile() || meta.nlink !== 1 || meta.size > MAX_BODY_BYTES) briefConflict('unsafe-folder');
+    text = fs.readFileSync(file, 'utf8');
+    const checks = extractCriteria(text);
+    if (!text.startsWith('# ' + briefId + ' · ') || !checks.length || checks.some(x => !x)) {
+      briefConflict('incomplete');
+    }
+  }
+  const revision = require('node:crypto').createHash('sha256').update(JSON.stringify([task, text])).digest('hex');
+  if (saving || action === 'approve') {
+    if (body.revision !== revision) briefConflict('changed');
+    if (fs.lstatSync(BACKLOG + '.tmp', { throwIfNoEntry: false })) briefConflict('unsafe-folder');
+    if (saving) {
+      fs.mkdirSync(BRIEF_DIR, { recursive: true });
+      briefPaths();
+      fs.writeFileSync(path.join(BRIEF_DIR, briefId + '-task.md'), text, { flag: 'wx' });
+      task.briefs.push(briefId);
+      task.status = 'open';
+    } else {
+      if (awaitsAnswer(task)) briefConflict('questions');
+      if (blockingDependencies(task, tasks.concat(readArchivedTasks(BACKLOG))).length) briefConflict('blocked');
+      task.status = 'ready';
+    }
+  }
+  return { id, status: task.status, text, revision };
+}
+
+function handleBriefDraft(req, res, id) {
+  if (!ownerStorageRequest(req)) return json(res, 403, { error: 'Open the local board directly.' });
+  readJsonBody(req, (err, body) => {
+    try {
+      if (err) return failRequest(res, err);
+      const { action } = body;
+      if (!['preview', 'save', 'read', 'approve'].includes(action)) throw badRequest('Unknown brief action');
+      const fields = ['action'];
+      if (action === 'save' || action === 'approve') fields.push('revision');
+      if (action === 'preview' || action === 'save') fields.push('outcome', 'criteria', 'scope');
+      if (Object.keys(body).some(k => !fields.includes(k))) throw badRequest('Unexpected brief field');
+      briefPaths();
+      if (action === 'preview' || action === 'read') {
+        const tasks = parseBacklog(fs.readFileSync(BACKLOG, 'utf8'));
+        const task = tasks.find(t => t.id === id);
+        if (!task) return json(res, 404, { error: 'Task not found' });
+        return json(res, 200, briefStep(task, body, tasks), { 'Cache-Control': 'no-store' });
+      }
+      applyNarrowWrite(req, res, id, action === 'save' ? ['backlog', 'open'] : ['open'],
+        'Task changed. Reopen it before continuing.', (task, tasks) => {
+          briefPaths();
+          return briefStep(task, body, tasks);
+        });
+    } catch (e) {
+      failRequest(res, e);
+    }
+  });
+}
+
 // The briefing session started by hand (T-0141). The drop into Open starts one
 // only for a task nobody has briefed yet; every other case is this button — a
 // brief that went stale, a session that died before writing one, a task that came
@@ -2282,6 +2432,7 @@ const TASK_ACTIONS = {
   cancel: handleCancelTask,
   open: handleOpenTask,
   backlog: handleReturnToBacklog,
+  'brief-draft': handleBriefDraft,
   briefing: handleBriefingSession,
   start: handleStartTask,
   rework: handleReworkTask,
@@ -2304,7 +2455,7 @@ const TASK_ACTION_RE = new RegExp(
 );
 
 // The actions that read a JSON body, and therefore have a Content-Type to check.
-const BODY_ACTIONS = ['answer', 'profile', 'labels'];
+const BODY_ACTIONS = ['brief-draft', 'answer', 'profile', 'labels'];
 
 function badRequest(message) {
   const e = new Error(message);
@@ -2760,9 +2911,24 @@ const routeRequest = (req, res) => {
     return;
   }
 
+  if (url.pathname === '/api/observer-setup') {
+    const headers = { 'Cache-Control': 'no-store' };
+    if (process.env.BRIEFBOARD_SETUP_UI !== '1' || !ownerStorageRequest(req) ||
+        req.method !== 'GET' || url.search || req.headers['x-briefboard-check'] !== 'codex') {
+      return json(res, 403, { status: 'unavailable' }, headers);
+    }
+    const { observerSetup } = require('./observer-setup');
+    return json(res, 200, { status: observerSetup(require('node:os').homedir()) }, headers);
+  }
+
   if (['/api/storage', '/api/storage/alerts', '/api/storage/refresh', '/api/storage/cancel'].includes(url.pathname) ||
       CLEANUP_ROUTES.has(url.pathname) || STORAGE_POLICY_ROUTES.has(url.pathname)) {
     storageRequest(req, res, url.pathname);
+    return;
+  }
+
+  if (url.pathname === '/api/agents') {
+    agentRequest(req, res, url);
     return;
   }
 
@@ -2772,6 +2938,7 @@ const routeRequest = (req, res) => {
   }
 
   if (url.pathname === '/api/board') {
+    if (packageVersion) res.setHeader('X-BriefBoard-Version', packageVersion);
     let stats;
     try {
       stats = boardStats();

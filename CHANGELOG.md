@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-29
+
+- Run `npx briefboard` in a Git project to open the board. Existing scripts can keep using `init`, `serve` and `serve --agents`.
+- Choose a worker and an optional reviewer in **Agents**. Saving roles leaves the decision to start a session to you.
+- Draft, preview and approve the first task brief in the browser without calling a model.
+- Check Insights enrollment and event availability separately from agent setup.
+- Keep English as the only root README in the npm package. Russian and Japanese editions ship under `doc/locales`.
+
 ## [0.8.0] - 2026-12-29
 
 Assign implementation and review to different agents in the same project. Follow each attempt, see which decisions need your input and check the branch before you merge. [Try six workflows](doc/guide/workflows.en.md).
@@ -908,6 +916,7 @@ First public slice.
   `HOST` / `AGENTBOARD_HOST`.
 - Zero runtime dependencies; requires Node.js >= 21.
 
+[0.8.1]: https://github.com/shinKatana0/briefboard/releases/tag/v0.8.1
 [0.8.0]: https://github.com/shinKatana0/briefboard/releases/tag/v0.8.0
 [Unreleased]: https://keepachangelog.com/en/1.1.0/
 [0.2.0]: https://github.com/shinKatana0/briefboard/releases/tag/v0.2.0

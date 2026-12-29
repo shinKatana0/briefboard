@@ -24,7 +24,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
@@ -32,7 +32,8 @@ const require = createRequire(import.meta.url);
 
 const SELF = fileURLToPath(import.meta.url);
 const PKG_ROOT = path.resolve(path.dirname(SELF), '..');
-const CWD = process.cwd();
+// Only the no-argument entry point can select a containing Git project.
+let CWD = process.cwd();
 
 // One sanitiser for text that comes out of a file and reaches a terminal, from
 // the module that reads the files this CLI prints text out of (server/trace.js,
@@ -501,14 +502,20 @@ function reportKept(kept) {
 const TASK_CLI = 'tools/task.mjs';
 const SERVER_REL = 'server/server.js';
 
-function init() {
-  console.log(`briefboard init - installing into ${CWD}`);
+function init({ launching = false } = {}) {
+  console.log(`briefboard init - installing into ${termSafe(CWD)}`);
   // One read for the whole run: `ownFile` is asked about every runtime file below.
   const { manifest, problem } = readManifest();
   const installed = [];
   const kept = [];
   for (const name of COPY_ENTRIES) {
     if (MERGE_ENTRIES.includes(name)) {
+      // Appending instructions to an existing agent file is an explicit init
+      // operation. A first visit to the board leaves that file alone.
+      if (launching && fs.existsSync(path.join(CWD, name))) {
+        console.log(`Kept ${name}. To add BriefBoard instructions, run npx briefboard init.`);
+        continue;
+      }
       const result = mergeEntry(name, manifest);
       if (result.installed) installed.push(result.installed);
       if (result.kept) kept.push(result.kept);
@@ -528,6 +535,7 @@ function init() {
   // no report (T-0299).
   const foreign = manifest || recorded ? kept : [];
   if (foreign.length > 0) reportKept(foreign);
+  if (launching) return;
 
   // The next steps are commands, so they may only name paths that hold
   // briefboard's own files: printing `node tools/task.mjs add ...` when that path
@@ -1420,13 +1428,104 @@ function usageError(message) {
   process.exit(1);
 }
 
+// A repository can contain its own server.js, tools and agent scripts. The
+// shortcut always loads this package, including on an existing installation.
+function launchRoot() {
+  const here = fs.realpathSync.native(CWD);
+  for (let dir = here; ; dir = path.dirname(dir)) {
+    if (fs.lstatSync(path.join(dir, '.git'), { throwIfNoEntry: false }) ||
+        fs.existsSync(manifestPath(dir))) return dir;
+    if (path.dirname(dir) === dir) return here;
+  }
+}
+
+// Check every destination before writing the first file. In particular a
+// linked parent, including a Windows junction, cannot redirect an install.
+function checkLaunchPaths(paths) {
+  for (const rel of paths) {
+    let dest = CWD;
+    for (const part of rel.split('/')) {
+      dest = path.join(dest, part);
+      const st = fs.lstatSync(dest, { throwIfNoEntry: false });
+      if (!st) break;
+      if (st.isSymbolicLink() || (!st.isDirectory() && (!st.isFile() || st.nlink !== 1))) {
+        throw new Error(`Check ${rel} for links or special files before opening the board.`);
+      }
+    }
+  }
+}
+
+async function launch() {
+  if (Number(process.versions.node.split('.')[0]) < 21) {
+    throw new Error('Install Node.js 21 or later (22 or 24 recommended), then run npx briefboard.');
+  }
+  CWD = launchRoot();
+  console.log(`BriefBoard ${packageVersion()} - ${termSafe(CWD)}`);
+  checkLaunchPaths([MANIFEST_REL, 'doc/backlog.md', 'doc/backlog-archive.md', 'doc/brief',
+    'doc/items.md', '.briefboard/boards', '.briefboard/sessions']);
+  const seen = boardStatusModule().chooseBoard(CWD);
+  if (seen.found) {
+    if (seen.url && await boardAnswers(seen.url)) {
+      console.log(`Already running. Open ${seen.url}`);
+      return;
+    }
+    throw new Error('A board may already be running. Run npx briefboard status in the project root to check it.');
+  }
+
+  const { locate } = await import('./agents.mjs');
+  const git = locate('git', CWD);
+  const repo = fs.existsSync(path.join(CWD, '.git'));
+  if (!git) console.log('Install Git and reopen your terminal to use workers. You can manage tasks now.');
+  else if (!repo) console.log('You can manage tasks here. To use workers, run git init and make a first commit.');
+  else {
+    const head = spawnSync(git, ['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'], {
+      cwd: CWD, stdio: 'ignore', windowsHide: true, timeout: 5000,
+    });
+    if (head.status !== 0) console.log('Check git status and make a first commit before starting a worker.');
+  }
+  if (!['codex', 'claude', 'kimi'].some(tool => locate(tool, CWD))) {
+    console.log('No agent CLI detected. You can create tasks now and connect an agent later.');
+  }
+  console.log('Keep local logs private. Add .briefboard/ to the root .gitignore before staging files.');
+  const { manifest, problem } = readManifest();
+  if (problem) {
+    console.warn('Check .briefboard/installed.json. It could not be read, so this launch skipped installation.');
+  } else if (manifest) {
+    if (manifest.version !== packageVersion()) console.log('Run npx briefboard update to preview changes to your project copy.');
+  } else if (repo && CWD !== PKG_ROOT) {
+    checkLaunchPaths(packageFiles());
+    init({ launching: true });
+    console.log('Review and commit the board files before starting workers.');
+  }
+
+  // Custom command templates and network exposure require explicit serve.
+  for (const name of ['BRIEFBOARD_WORKER_CMD', 'BRIEFBOARD_REVIEW_CMD', 'BRIEFBOARD_SESSION_CMD',
+    'BRIEFBOARD_ORCHESTRATOR_CMD', 'BRIEFBOARD_SETUP_CMD', 'BRIEFBOARD_PROFILES',
+    'BRIEFBOARD_INSIGHTS_ATTRIBUTION', 'BRIEFBOARD_ALLOWED_HOSTS']) delete process.env[name];
+  process.env.AGENTBOARD_ROOT = CWD;
+  process.env.AGENTBOARD_HOST = '127.0.0.1';
+  process.env.BRIEFBOARD_SETUP_UI = '1';
+  console.log('Open the local URL below. Press Ctrl+C to stop the board.');
+  require(path.join(PKG_ROOT, 'server', 'server.js'));
+}
+
 const [cmd, ...args] = process.argv.slice(2);
-if (cmd === undefined || cmd === 'init') {
+if (cmd === undefined) {
+  try {
+    await launch();
+  } catch (e) {
+    console.error(`briefboard: ${termSafe(e.message)}`);
+    process.exitCode = 1;
+  }
+} else if (cmd === 'init') {
   init();
 } else if (['--help', '-h', 'help'].includes(cmd)) {
   console.log(`BriefBoard keeps tasks, briefs and reviews in your project.
 
-Start in the root of a trusted Git project with Node.js 21 or later.
+Start in a trusted Git project with Node.js 21 or later.
+  npx briefboard            Set up the board and open the printed URL. Ctrl+C stops it.
+
+Separate installation and launch
   npx briefboard init       Add the board files. Check the list of skipped files.
   npx briefboard serve      Open the printed URL and choose New task. Ctrl+C stops the board.
 

@@ -86,6 +86,8 @@ async function insightsResponse(url, { projectRoot, projectName } = {}) {
   return {
     status: 200,
     body: {
+      sourceActivity: currentProject && (!options.projectId || options.projectId === currentProject)
+        ? sourceActivity(events, currentProject, options) : null,
       report: summarizeInsights(events, options),
       collector,
       registered: registered.map(item => item.projectId).filter(id => PROJECT_ID.test(id)),
@@ -93,6 +95,19 @@ async function insightsResponse(url, { projectRoot, projectName } = {}) {
       currentProjectName: currentProject && typeof projectName === 'string' ? projectName : null,
     },
   };
+}
+
+// Use the report window for event dates, and receipt times for diagnostics.
+function sourceActivity(events, projectId, { from, to }) {
+  const latest = { observer: null, live: null };
+  const declared = new Set();
+  for (const { occurredAt, observedAt, projectId: id, source, payload, eventType } of events) {
+    if (id !== projectId || occurredAt > to || (from && occurredAt < from)) continue;
+    if (source !== 'observer' && source !== 'live') continue;
+    if (observedAt > (latest[source] || '')) latest[source] = observedAt;
+    if (source === 'live' && eventType === 'run_attributed' && payload.harness) declared.add(payload.harness);
+  }
+  return { ...latest, declared: [...declared].sort() };
 }
 
 module.exports = { INSIGHTS_ROUTES, insightsResponse };

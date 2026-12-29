@@ -25,8 +25,8 @@ const header = (text) => text.split('\n## ')[0];
 
 describe('translated docs warn that they lag behind English (T-0106)', () => {
   const TRANSLATIONS = [
-    ['README.ru.md', 'README.md'],
-    ['README.ja.md', 'README.md'],
+    ['doc/locales/README.ru.md', 'README.md'],
+    ['doc/locales/README.ja.md', 'README.md'],
     ['doc/guide/guide.ru.md', 'guide.en.md'],
     ['doc/guide/guide.ja.md', 'guide.en.md'],
   ];
@@ -1070,7 +1070,7 @@ describe('PROTOCOL.md writing rule 6 lists and counts the router (T-0331)', () =
 describe('the watchdog floor is documented as a floor (T-0233)', () => {
   const { parseInterval, MIN_INTERVAL_MS } = require('../server/watchdog.js');
 
-  const READMES = ['README.md', 'README.ru.md', 'README.ja.md'];
+  const READMES = ['README.md', 'doc/locales/README.ru.md', 'doc/locales/README.ja.md'];
   const GUIDES = ['doc/guide/guide.en.md', 'doc/guide/guide.ru.md', 'doc/guide/guide.ja.md'];
   const DOCS = [...READMES, ...GUIDES];
 
@@ -1140,7 +1140,7 @@ describe('the watchdog floor is documented as a floor (T-0233)', () => {
 // translations for as long as they existed, which is why the decision needs a
 // guard of its own here.
 describe('the shipped session prompts are the same English text everywhere (T-0234)', () => {
-  const READMES = ['README.md', 'README.ru.md', 'README.ja.md'];
+  const READMES = ['README.md', 'doc/locales/README.ru.md', 'doc/locales/README.ja.md'];
   const GUIDES = ['doc/guide/guide.en.md', 'doc/guide/guide.ru.md', 'doc/guide/guide.ja.md'];
 
   // The guides carry no ready-to-copy review command; the READMEs do. Naming the
@@ -1217,8 +1217,8 @@ describe('the old name appears only as a former name (T-0254)', () => {
   // the file to GitHub, so it lives under the same rule as the six above.
   const PUBLIC_DOCS = [
     'README.md',
-    'README.ru.md',
-    'README.ja.md',
+    'doc/locales/README.ru.md',
+    'doc/locales/README.ja.md',
     'doc/guide/guide.en.md',
     'doc/guide/guide.ru.md',
     'doc/guide/guide.ja.md',
@@ -2911,7 +2911,7 @@ describe('the shipped documents describe the heading that reconciles (T-0542, D.
   it('the four translated documents say nothing about it, which is the rule (T-0106)', () => {
     // Translations are written once per release, not in every task. If one of
     // them grew this paragraph, this branch broke that rule rather than kept it.
-    for (const file of ['README.ru.md', 'README.ja.md', 'doc/guide/guide.ru.md', 'doc/guide/guide.ja.md']) {
+    for (const file of ['doc/locales/README.ru.md', 'doc/locales/README.ja.md', 'doc/guide/guide.ru.md', 'doc/guide/guide.ja.md']) {
       assert.ok(
         !read(file).includes('undecided'),
         `${file} was translated inside a task, which T-0106 puts in the release step`

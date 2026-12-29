@@ -395,7 +395,7 @@ What is in / what is out.
 5. Dates are always the actual current moment, written in the shape the field table gives —
    never a guessed or back-dated one.
 6. **The exceptions** — `ui/index.html` may reach `doc/backlog.md` directly, bypassing the
-   CLI/orchestrator, but only through these fourteen narrow server endpoints (four of which
+   CLI/orchestrator, but only through these fifteen narrow server endpoints (four of which
    write nothing to the backlog at all). The count is not prose: briefboard's own tests hold
    it, and this list, against `TASK_ACTIONS` in `server/server.js`, because both had gone
    stale twice (T-0331).
@@ -421,6 +421,11 @@ What is in / what is out.
      `POST /api/session/:id/stop` and after the write, never before: a refused transition costs
      no session, and a kill that finds nothing to stop is reported in the answer rather than
      allowed to undo the transition.
+   - `POST /api/task/:id/brief-draft` — prepare a first brief by hand on a local board.
+     Preview writes nothing. Save creates and links a new first brief, moving a backlog
+     task to open without starting an agent. Approve moves an open task to ready after
+     checking the reviewed revision, linked file, session and dependencies. A blocked
+     task can keep its saved brief and come back for approval when the work is unblocked.
    - `POST /api/task/:id/briefing` (T-0141) — the "start the briefing session" button in the
      card's dialog. It is **not** a transition and it writes nothing: the task must ALREADY be in
      `open` (anything else is 409, an unknown id 404), and all it does is start the briefing
@@ -608,13 +613,13 @@ What is in / what is out.
    locked atomic-write pattern (tmp file + rename) — so the CLI and the UI can never produce
    different formats or duplicate IDs. This does not override the rule in point 2: apart from
    the transitions listed here, every status change is still made only by the
-   orchestrator (and the worker's two transitions) through the CLI — `ready` and `review` have
-   no route that sets them (`/briefing`, `/review` and `/resume` start a session and change
+   orchestrator (and the worker's two transitions) through the CLI — only explicit approval in `/brief-draft`
+   sets `ready` in the UI. No route sets `review` (`/briefing`, `/review` and `/resume` start a session and change
    nothing), `in_progress` has two, the step out of `ready` and the step back out of `review`,
    and `done` only the one above,
    out of `review` and behind the merge check. `backlog` has one too, and it is the one step of
    the graph that runs in both directions (T-0141).
-   What that check reads is a fifteenth route, `GET /api/git/:id`: the
+   What that check reads is a sixteenth route, `GET /api/git/:id`: the
    task's branch, whether HEAD contains it, its worktree and whether that tree is clean. It is
    a read, it is asked for when a card is opened or rechecked rather than on every board
    update, and it changes nothing at all.

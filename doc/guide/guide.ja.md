@@ -44,8 +44,7 @@ BriefBoard はタスクを `doc/backlog.md` に、作業指示を `doc/brief/` �
 
 ## 3. インストール
 
-始める方法は 2 つあります。既存のプロジェクトに briefboard を追加したい場合は
-(a) を、briefboard リポジトリ自体の中で作業したい場合は (b) を選んでください。
+[最初の指示書、エージェント設定、手動レビュー](start.ja.md) · `npx briefboard`
 
 ### (a) `npx briefboard init`
 

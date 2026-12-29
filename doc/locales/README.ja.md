@@ -1,6 +1,6 @@
 # BriefBoard
 
-[English](https://github.com/shinKatana0/briefboard/blob/main/README.md) · [Русский](https://github.com/shinKatana0/briefboard/blob/main/README.ru.md) · 日本語
+[English](https://github.com/shinKatana0/briefboard/blob/main/README.md) · [Русский](https://github.com/shinKatana0/briefboard/blob/main/doc/locales/README.ru.md) · 日本語
 
 *リリースの間は [英語版 README](https://github.com/shinKatana0/briefboard/blob/main/README.md) が先に更新されます。*
 
@@ -10,39 +10,34 @@
 
 ## 既存のプロジェクトで試す
 
-ブラウザ、npm、Node.js 21 以降（22 または 24 を推奨）を用意します。初回コミットがあり、未保存の変更がない信頼できる Git リポジトリのルートで作業します。ログが Git に入らないよう、ルートの `.gitignore` に `.briefboard/` を手動で追加します。
+信頼できる Git プロジェクトで、未保存の変更がないブランチを使います。Node.js 21 以上（22 または 24 を推奨）、npm、ブラウザーが必要です。エージェントや BriefBoard アカウントがなくても使えます。
 
 ```sh
-npx briefboard init
+npx briefboard
+```
+
+ターミナルに表示されたローカル URL を開き、タスクを作成します。Ctrl+C で停止し、次回も同じコマンドを実行します。
+
+初回はサブフォルダーから起動しても Git ルートにボードのファイルが追加されます。変更を確認し、ステージする前にルートの `.gitignore` に `.briefboard/` を自分で追加してください。共有前に別のターミナルでルートから確認できます。
+
+```sh
 git check-ignore .briefboard/installed.json
 git ls-files .briefboard/
 ```
 
-最初の確認ではパスが表示され、次の確認では何も表示されないのが正常です。追跡済みのファイルがあれば、共有する前に確認してください。`AGENTS.md` と `CLAUDE.md` の追記を含めて差分を確認し、共有するボードのファイルだけをコミットします。
-
-```sh
-npx briefboard serve
-```
-
-端末の URL を開き、「README に実行例を追加する」というタスクを作成して Open に移します。エージェントや BriefBoard アカウントは不要です。Ctrl+C で停止し、同じコマンドで再開できます。
+最初の確認でパスが表示され、次の確認で何も表示されなければ正常です。追跡済みのローカルファイルがあれば共有前に対処します。エージェント用の作業コピーにはコミット済みのファイルだけが入ります。実行前に最初のコミットが必要です。
 
 ## 実装とレビューを分ける
 
-ボードを停止し、各 CLI をインストールしてログインします。Windows のプリセットにはプロジェクト外のネイティブ .exe が必要です。検出しても認証状態は確認できません。設定を保存してもモデルは呼び出されません。
+Claude Code が実装し、Codex がレビューします。マージする変更は自分で決めます。
 
-```sh
-npx briefboard agents
-npx briefboard agents --worker claude --reviewer codex --save
-npx briefboard serve --agents
-```
+各 CLI をインストールし、個別にログインします。「エージェント」で実装とレビューの担当を選び、「保存して有効化」を押します。どちらの役割にも Codex CLI、Claude Code、Kimi CLI を選べます。1 つだけなら「自分でレビューする」を選びます。検出で分かるのは実行ファイルの場所だけです。保存時にモデルは呼び出されません。実行すると外部サービスへのコード送信や課金が発生する場合があります。
 
-どちらの役割にも `kimi` を指定できます。自分でレビューする場合は実装担当だけを設定します。エージェントを起動すると外部サービスへのコード送信や課金が発生する場合があります。
+1. 新しいタスクのタイトルに「実行例を追加」と入力し、「作成して指示書を書く」を選びます。期待する結果を書き、受け入れ条件を 1 行に 1 つずつ記入します。例は「README にコマンドと期待される出力がある」です。制約は任意です。
+2. 「プレビュー」で確認し、「保存してオープンに移す」を選びます。指示書を読み、依存するタスクを完了してから「承認して着手可能にする」を押します。モデルは不要です。
+3. 「作業を開始」を選んで実行を確認します。 ログで進捗を確認します。レビュー担当を起動するか、自分で差分を確認します。テストし、必要なら修正を依頼します。自分でマージしてから承認します。
 
-1. [ブリーフを作成してタスクを「着手可能」に変更](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/start.ja.md)し、「README にコマンドと期待する出力がある」などの確認条件を書きます。
-2. 準備ができたカードを作業中に移し、開始を確認します。実装担当は別の Git 作業ツリーで作業します。ログで進捗を確認できます。
-3. レビューを開始し、ログの指摘と差分を確認してテストします。必要なら差し戻します。最後に自分でマージして承認します。
-
-[活用例（英語）](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/workflows.en.md) · [画面一覧](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/gallery.md)
+[最初の指示書、エージェント設定、手動レビュー](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/start.ja.md) · [活用例（英語）](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/workflows.en.md) · [画面一覧](https://github.com/shinKatana0/briefboard/blob/main/doc/guide/gallery.md)
 
 ## 複数の作業を確認する
 
@@ -125,7 +120,7 @@ node tools/screenshot.mjs --lang en"
   node server/server.js
 ```
 
-[doc/producer-contract.md](doc/producer-contract.md)
+[doc/producer-contract.md](../producer-contract.md)
 
 </details>
 

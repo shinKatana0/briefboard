@@ -238,6 +238,12 @@
   #theme-toggle { font-size: 13px; line-height: 1; padding: 3px 8px 2px; }
   /* Destructive, so it only turns red under the pointer: a permanently red
      button in the header would read as an alarm on a healthy board. */
+  #welcome { margin-bottom: 14px; }
+  #welcome-skip { float: right; }
+  #welcome-title { font-size: 15px; margin: 4px 0 14px; }
+  .welcome-options { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(230px,100%),1fr)); gap: 10px; clear: both; }
+  .welcome-options .tf-btn { text-transform: none; letter-spacing: normal; text-align: left; font: inherit; padding: 12px; white-space: normal; }
+  .welcome-options span { display: block; font-size: 13px; line-height: 1.5; color: var(--muted); margin-top: 5px; }
   #exit-board { font-size: 13px; line-height: 1; padding: 3px 8px 2px; }
   #exit-board:hover { color: var(--p0); border-color: color-mix(in srgb, var(--p0) 55%, transparent); }
   /* The "+" glyph reads as the action, the word beside it says which action
@@ -402,6 +408,14 @@
   /* The panel takes focus (tabindex="-1") when a dialog opens; suppress the
      focus ring on the container itself - inner controls keep their own. */
   .panel:focus { outline: none; }
+  .agent-center { font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+  .agent-center p { margin: 0 0 12px; }
+  .agent-center [role="status"] { color: var(--text); font-weight: 600; }
+  .agent-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(210px,100%),1fr)); gap: 12px; margin-bottom: 12px; }
+  .agent-row select { width: 100%; padding: 8px; margin-top: 4px; background: var(--surface);
+    color: var(--text); border: 1px solid var(--border); border-radius: 4px; }
+  .agent-row select:disabled { opacity: .6; }
+  .agent-center .storage-actions { margin-bottom: 14px; }
   .panel .head { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; margin-bottom: 8px; }
   .panel h2 { font-size: 17px; font-weight: 600; margin: 2px 0 14px; }
   .status-chip { font: 600 10.5px var(--mono); text-transform: uppercase; letter-spacing: .06em; border-radius: 4px; padding: 3px 7px 2px; color: var(--chip-ink); }
@@ -693,7 +707,7 @@
      below the chips instead of sitting beside them (T-0282). */
   .task-form .label-editor input { width: auto; }
   .form-error { min-height: 18px; margin-top: 10px; font: 12px var(--mono); color: var(--p0); }
-  .form-actions { display: flex; gap: 8px; margin-top: 4px; }
+  .form-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
   .form-actions button { padding: 5px 14px 4px; }
   .form-actions .primary { background: var(--st-open); border-color: var(--st-open); color: var(--chip-ink); }
 
@@ -1160,16 +1174,27 @@
   </div>
   <input type="search" id="search-filter" class="tf-btn search-input" placeholder="">
   <button id="export-excel" class="tf-btn" type="button">Export Excel</button>
+  <button id="agent-center" class="tf-btn" type="button"></button>
   <select id="lang-toggle" class="tf-btn">
     <option value="en">English</option>
     <option value="ru">Русский</option>
     <option value="ja">日本語</option>
   </select>
   <button id="theme-toggle" class="tf-btn" type="button"><span id="theme-icon" aria-hidden="true"></span></button>
+  <button id="welcome-toggle" class="tf-btn" type="button" aria-controls="welcome">?</button>
   <button id="exit-board" class="tf-btn" type="button"><span aria-hidden="true">⏻</span></button>
   <div id="live"><span class="dot"></span><span id="live-text">live</span></div>
 </header>
 <main>
+  <section id="welcome" class="storage-panel" aria-labelledby="welcome-title" hidden>
+    <button id="welcome-skip" type="button" class="tf-btn"></button>
+    <h2 id="welcome-title"></h2>
+    <div class="welcome-options">
+      <button id="welcome-tasks" type="button" class="tf-btn"><strong id="welcome-tasks-label"></strong><span id="welcome-tasks-hint"></span></button>
+      <button id="welcome-agents" type="button" class="tf-btn"><strong id="welcome-agents-label"></strong><span id="welcome-agents-hint"></span></button>
+      <button id="welcome-insights" type="button" class="tf-btn"><strong id="welcome-insights-label"></strong><span id="welcome-insights-hint"></span></button>
+    </div>
+  </section>
   <div class="board-note" id="board-note" hidden></div>
   <div class="board" id="board"></div>
   <details class="strip" id="strip-done"></details>
@@ -1195,6 +1220,7 @@
       <summary id="storage-settings-title"></summary>
       <div id="storage-settings-body"></div>
     </details>
+    <p id="disk-hint" class="storage-note"></p>
     <div id="storage-content"></div>
   </section>
   <section class="storage" id="insights" aria-labelledby="insights-heading" hidden>
@@ -1237,6 +1263,31 @@ const I18N = {
     hint_close: 'esc — close', brief_loading: 'Loading brief…', brief_error: 'error',
     brief_unavailable: 'Server unavailable', meta_type: 'type', meta_status: 'status',
     meta_created: 'created', meta_closed: 'closed', meta_briefs: 'briefs',
+    brief_create: "Create and write brief",
+    brief_write: "Write a brief",
+    brief_check: "Check saved brief",
+    brief_what: "Expected result",
+    brief_checks: "How will you check it? One criterion per line, up to 50.",
+    brief_scope: "Constraints (optional)",
+    brief_preview: "Preview",
+    brief_edit: "Edit",
+    brief_save: "Save and move to Open",
+    brief_approve: "Approve and mark Ready",
+    brief_saved: "Saved. Check the brief before approval. No agent starts here.",
+    brief_work: "Start work",
+    brief_agents: "Choose agents",
+    brief_manual: "Review the diff and run your checks. Send back for fixes, or merge the branch yourself before accepting. A reviewer reports findings. You decide what to merge.",
+    brief_git: "Workers see committed project files. Commit the files they need and keep .briefboard/ out of Git.",
+    brief_changed: "The task or brief changed. Reopen the card and check it again.",
+    brief_unsafe: "Check write access and make sure doc and doc/brief are project folders without links.",
+    brief_busy: "Wait for the current agent session to finish.",
+    brief_questions: "Answer the questions on the card first.",
+    brief_blocked: "Finish the tasks listed under dependencies before approval.",
+    brief_exists: "A first brief already exists. Reopen the task and check its links before continuing.",
+    brief_invalid: "Enter a result and 1–50 checks. Keep the text short and use plain text.",
+    brief_incomplete: "Check the file heading and add a checklist under Acceptance criteria.",
+    brief_local: "Open this board directly on your computer to prepare a brief.",
+    brief_failed: "Could not finish. Check the board connection and reopen the card to see what was saved.",
     meta_depends: 'depends on', empty_depends: 'none', dep_unknown: 'unknown task',
     dep_cancelled_hint: 'prerequisite cancelled',
     awaiting_label: 'needs answer',
@@ -1257,6 +1308,42 @@ const I18N = {
     review_unplaced_hint: 'Rows that address no criterion this card\'s briefs still have, or blocks this version of the board cannot read.',
     card_spent: 'spent {duration}',
     card_spent_hint: 'Total time of every agent session on this task; + means one is still running',
+    agent_title: "Agents",
+    agent_wait: "Checking available tools…",
+    agent_worker: "Worker",
+    agent_reviewer: "Reviewer",
+    agent_manual: "I’ll review the change",
+    agent_off: "No worker",
+    agent_yes: "Detected",
+    agent_no: "Not found on PATH",
+    agent_custom: "Custom command",
+    agent_labels: "Model provider (optional)",
+    agent_unknown: "Unknown",
+    agent_about: "Sign in through each CLI. Detection does not verify version, permissions or login.",
+    agent_backend: "Provider labels describe your existing setup. For Claude Code using Kimi, choose Moonshot. Labels never change the model.",
+    agent_active: "Enabled on this board",
+    agent_saved: "Saved for this project",
+    agent_ready: "You can save roles now. Start each run from a task when you’re ready.",
+    agent_empty: "No agent is enabled. You can still manage tasks.",
+    agent_insightsOn: "Insights is on for this project. Check Insights for recorded runs.",
+    agent_insightsOff: "Insights is off for this project.",
+    agent_insightsError: "Open Insights to check collection.",
+    agent_observer: "Codex Desktop and CLI observation requires separate hook approval. Claude and Kimi activity is available only for runs started here.",
+    agent_save: "Save and enable",
+    agent_disable: "Disable on this board",
+    agent_confirm: "Save these roles for this project and enable them here? This replaces any previous selection. Nothing runs now. Future runs may send code to a provider and incur charges.",
+    agent_manualSetup: "For custom commands, set BRIEFBOARD_WORKER_CMD or BRIEFBOARD_REVIEW_CMD in your terminal and use npx briefboard serve.",
+    agent_readOnly: "To edit presets, stop this board when sessions finish and run npx briefboard in the project root.",
+    agent_missing: "Install a supported CLI outside this project, add it to PATH and restart the board.",
+    agent_windows: "On Windows use native .exe files.",
+    agent_repository: "Check Git and create the first commit in this repository before enabling agents.",
+    agent_settings: "Unable to use saved roles. Check your local settings with npx briefboard agents.",
+    agent_moved: "A saved executable changed or is missing. Check npx briefboard agents before replacing these roles.",
+    agent_local: "Open the local address printed by BriefBoard to check agents.",
+    agent_invalid: "Choose an available worker or reviewer.",
+    agent_busy: "Wait for active sessions to finish, then try again.",
+    agent_stale: "Settings changed. Reopen Agents and check the new selection.",
+    agent_close: "Close",
     lang_switch_title: 'Switch language', reconnecting: 'reconnecting…',
     export_button: 'Export Excel', xlsx_col_id: 'ID', xlsx_col_priority: 'Priority', xlsx_col_title: 'Title',
     xlsx_col_description: 'Description', xlsx_col_brief: 'Brief', xlsx_col_status: 'Status',
@@ -1266,7 +1353,7 @@ const I18N = {
     return_failed: 'Failed to put the task back into the backlog',
     confirm_return_session: 'Put {id} "{title}" back into the backlog?\n\nA briefing session is running on it and will be stopped. Everything already written stays — the brief, the questions and the answers — so opening the task again later costs no second briefing.',
     confirm_start: 'Start task {id} "{title}"?\n\nAn agent session will be started: it works in its own git branch and writes and commits code there.',
-    confirm_start_no_session: 'Move {id} "{title}" to In Progress?\n\nNo worker command is configured (BRIEFBOARD_WORKER_CMD), so no session will be started. To run an agent, cancel and check your options with npx briefboard agents.',
+    confirm_start_no_session: 'Move {id} "{title}" to In Progress?\n\nNo worker command is configured (BRIEFBOARD_WORKER_CMD), so no session will be started. To run an agent, cancel and click “Choose agents” on the task card, or run npx briefboard agents in your terminal.',
     start_failed: 'Failed to start the task',
     start_rolled_back: 'The session for {id} did not start: {reason}.\n\nThe task has been put back to Ready — nothing is running on it, and you can drop it again once the reason is fixed. The session log has the detail.',
     search_placeholder: 'Search title/description/labels…',
@@ -1426,6 +1513,28 @@ const I18N = {
     view_storage: 'Storage', view_storage_title: 'Storage inventory and disk capacity',
     view_insights: "Insights",
     view_insights_title: "Local delivery and collection metrics",
+    welcome_title: "Get started",
+    welcome_skip: "Skip for now",
+    welcome_tasks: "Manage tasks",
+    welcome_tasks_hint: "Create your first task. No agent required.",
+    welcome_agents: "Work with AI agents",
+    welcome_agents_hint: "Choose who does the work and who reviews it.",
+    welcome_insights: "Explore Insights",
+    welcome_insights_hint: "See how to track coding sessions locally. Collection is optional.",
+    disk_hint: "Refresh to measure folders again. Unknown sizes may change the total. Review cleanup eligibility before choosing what to remove.",
+    source_live: "This project · latest board event received",
+    source_observer: "This project · latest Codex hook event received",
+    source_tools: "Declared tools on managed runs",
+    source_empty: "No matching event in this report",
+    source_location: "Local activity metadata only. Default folder: ~/.briefboard/insights-v1. Check the location with npx briefboard insights status.",
+    source_disable: "Save the project ID before running npx briefboard insights disable in this project. History is kept.",
+    source_help: "For Claude Code and Kimi, start runs from the board. Direct sessions require Codex CLI or Desktop with hook support. Review and trust the commands in Codex, start a new session here, then refresh Insights.",
+    observer_check: "Check ~/.codex/hooks.json",
+    observer_both: "Found both BriefBoard hook entries. Trust and execution are unverified.",
+    observer_partial: "Only one standard entry found. Check SessionStart and SessionEnd.",
+    observer_missing: "No standard BriefBoard entries found in the default file. Check your Codex setup.",
+    observer_unknown: "Could not check the default file safely. Check the hook entries in Codex.",
+    observer_unavailable: "Open the local board with npx briefboard to check hooks.",
     insights_period: "Period",
     insights_days: "Last {n} days",
     insights_retained: "All retained observations",
@@ -1646,6 +1755,31 @@ const I18N = {
     hint_close: 'esc — закрыть', brief_loading: 'Загрузка брифа…', brief_error: 'ошибка',
     brief_unavailable: 'Сервер недоступен', meta_type: 'тип', meta_status: 'статус',
     meta_created: 'создана', meta_closed: 'закрыта', meta_briefs: 'брифы',
+    brief_create: "Создать и составить задание",
+    brief_write: "Составить задание",
+    brief_check: "Проверить задание",
+    brief_what: "Ожидаемый результат",
+    brief_checks: "Как проверить результат? По одному критерию на строку, до 50.",
+    brief_scope: "Ограничения (необязательно)",
+    brief_preview: "Предпросмотр",
+    brief_edit: "Изменить",
+    brief_save: "Сохранить в «Открыта»",
+    brief_approve: "Одобрить и подготовить к работе",
+    brief_saved: "Задание сохранено. Проверьте его перед одобрением. Агент пока не запустится.",
+    brief_work: "Начать работу",
+    brief_agents: "Выбрать агентов",
+    brief_manual: "Проверьте изменения и запустите тесты. Верните задачу на доработку или сами объедините ветки перед приёмкой. Рецензент даёт заключение, решение принимаете вы.",
+    brief_git: "Исполнитель видит файлы из последнего коммита. Включите в коммит нужные файлы и исключите .briefboard/ из Git.",
+    brief_changed: "Задача или задание изменились. Откройте карточку заново и проверьте содержимое.",
+    brief_unsafe: "Проверьте доступ на запись. Каталоги doc и doc/brief должны быть папками проекта без ссылок.",
+    brief_busy: "Дождитесь завершения текущего сеанса агента.",
+    brief_questions: "Сначала ответьте на вопросы в карточке.",
+    brief_blocked: "Перед одобрением завершите задачи из списка зависимостей.",
+    brief_exists: "Первое задание уже существует. Откройте карточку заново и проверьте ссылки на задания.",
+    brief_invalid: "Укажите результат и от 1 до 50 проверок. Используйте короткий текст без разметки.",
+    brief_incomplete: "Проверьте заголовок файла и добавьте список проверок в раздел Acceptance criteria.",
+    brief_local: "Чтобы составить задание, откройте доску напрямую на своём компьютере.",
+    brief_failed: "Не удалось завершить действие. Проверьте соединение и откройте карточку заново, чтобы увидеть сохранённые данные.",
     meta_depends: 'зависит от', empty_depends: 'нет', dep_unknown: 'нет такой задачи',
     dep_cancelled_hint: 'предпосылка отменена',
     awaiting_label: 'ждёт ответа',
@@ -1666,6 +1800,42 @@ const I18N = {
     review_unplaced_hint: 'Строки, которые не относятся ни к одному из нынешних критериев брифа, либо блоки, которые эта версия доски не читает.',
     card_spent: 'потрачено {duration}',
     card_spent_hint: 'Суммарное время всех агентских сессий по задаче; + значит, одна ещё идёт',
+    agent_title: "Агенты",
+    agent_wait: "Проверяем доступные инструменты…",
+    agent_worker: "Исполнитель",
+    agent_reviewer: "Рецензент",
+    agent_manual: "Проверю самостоятельно",
+    agent_off: "Без исполнителя",
+    agent_yes: "Найден",
+    agent_no: "Не найден в PATH",
+    agent_custom: "Своя команда",
+    agent_labels: "Провайдер модели (необязательно)",
+    agent_unknown: "Неизвестен",
+    agent_about: "Войдите в каждый CLI отдельно. Обнаружение программы не проверяет версию, разрешения и вход.",
+    agent_backend: "Метка описывает текущую настройку и не меняет модель. Для Claude Code с Kimi выберите Moonshot.",
+    agent_active: "Включено на этой доске",
+    agent_saved: "Сохранено для проекта",
+    agent_ready: "Можно сохранить роли. Для запуска откройте нужную задачу.",
+    agent_empty: "Агенты отключены. С задачами можно работать без них.",
+    agent_insightsOn: "Сбор включён. Записанные запуски смотрите в Аналитике.",
+    agent_insightsOff: "Сбор аналитики для проекта выключен.",
+    agent_insightsError: "Проверьте состояние сбора в Аналитике.",
+    agent_observer: "Для наблюдения за Codex Desktop и CLI подтвердите хуки отдельно. Для Claude и Kimi учитываются только запуски с доски.",
+    agent_save: "Сохранить и включить",
+    agent_disable: "Отключить на этой доске",
+    agent_confirm: "Сохранить роли для проекта и включить их здесь? Выбор заменит предыдущий. Сейчас ничего не запустится. Позднее агент может отправить код провайдеру, а запуск может быть платным.",
+    agent_manualSetup: "Для своих команд задайте BRIEFBOARD_WORKER_CMD или BRIEFBOARD_REVIEW_CMD в терминале и запустите npx briefboard serve.",
+    agent_readOnly: "Чтобы изменить роли, дождитесь окончания сеансов, остановите доску и выполните npx briefboard в корне проекта.",
+    agent_missing: "Установите CLI вне проекта, добавьте его в PATH и перезапустите доску.",
+    agent_windows: "В Windows нужен исполняемый файл .exe.",
+    agent_repository: "Проверьте Git и создайте первый коммит в этом репозитории до включения агентов.",
+    agent_settings: "Не удалось применить роли. Проверьте локальные настройки командой npx briefboard agents.",
+    agent_moved: "Путь к программе изменился или она недоступна. Перед заменой ролей проверьте npx briefboard agents.",
+    agent_local: "Для настройки откройте локальный адрес из терминала BriefBoard.",
+    agent_invalid: "Выберите доступного исполнителя или рецензента.",
+    agent_busy: "Дождитесь завершения активных сеансов и повторите попытку.",
+    agent_stale: "Настройки изменились. Снова откройте раздел «Агенты» и проверьте выбор.",
+    agent_close: "Закрыть",
     lang_switch_title: 'Сменить язык', reconnecting: 'переподключение…',
     export_button: 'Экспорт Excel', xlsx_col_id: 'ID', xlsx_col_priority: 'Приоритет', xlsx_col_title: 'Заголовок',
     xlsx_col_description: 'Описание', xlsx_col_brief: 'Бриф', xlsx_col_status: 'Статус',
@@ -1675,7 +1845,7 @@ const I18N = {
     return_failed: 'Не удалось вернуть задачу в бэклог',
     confirm_return_session: 'Вернуть {id} «{title}» в бэклог?\n\nПо ней идёт брифинг-сессия, она будет остановлена. Всё уже написанное остаётся — бриф, вопросы и ответы, — поэтому повторное открытие задачи не потребует второго брифинга.',
     confirm_start: 'Взять задачу {id} «{title}» в работу?\n\nБудет запущена агентская сессия: она работает в отдельной git-ветке, пишет код и коммитит его туда.',
-    confirm_start_no_session: 'Перевести задачу {id} «{title}» в работу?\n\nКоманда исполнителя (BRIEFBOARD_WORKER_CMD) не задана, поэтому сессия не запустится. Если нужен агент, отмените переход и выполните npx briefboard agents.',
+    confirm_start_no_session: 'Перевести задачу {id} «{title}» в работу?\n\nКоманда исполнителя (BRIEFBOARD_WORKER_CMD) не задана, поэтому сессия не запустится. Если нужен агент, отмените переход и нажмите «Выбрать агентов» в карточке задачи или выполните npx briefboard agents в терминале.',
     start_failed: 'Не удалось взять задачу в работу',
     start_rolled_back: 'Сессия по задаче {id} не запустилась: {reason}.\n\nЗадача возвращена в Ready — над ней ничего не работает, и её можно перетащить снова, когда причина устранена. Подробности — в логе сессии.',
     search_placeholder: 'Поиск по названию/описанию/меткам…',
@@ -1835,6 +2005,28 @@ const I18N = {
     view_storage: 'Хранилище', view_storage_title: 'Размеры файлов и ёмкость диска',
     view_insights: "Аналитика",
     view_insights_title: "Локальные метрики работы и сбора данных",
+    welcome_title: "С чего начать",
+    welcome_skip: "Пропустить",
+    welcome_tasks: "Вести задачи",
+    welcome_tasks_hint: "Создайте первую задачу. Агент не нужен.",
+    welcome_agents: "Подключить ИИ-агентов",
+    welcome_agents_hint: "Выберите, кто выполнит задачу и кто её проверит.",
+    welcome_insights: "Открыть Insights",
+    welcome_insights_hint: "Узнайте, как сохранять статистику сессий на компьютере. Сбор можно пропустить.",
+    disk_hint: "Обновите данные, чтобы измерить папки заново. Если размер части папок неизвестен, сумма неполная. Перед очисткой проверьте, что можно удалить.",
+    source_live: "Последнее событие с этой доски",
+    source_observer: "Последнее событие от хука Codex в этом проекте",
+    source_tools: "Указанные инструменты управляемых запусков",
+    source_empty: "В отчёте нет подходящих событий",
+    source_location: "Сохраняются только локальные метаданные активности. Папка по умолчанию — ~/.briefboard/insights-v1. Проверить путь можно командой npx briefboard insights status.",
+    source_disable: "Перед отключением сохраните ID проекта. В его каталоге выполните npx briefboard insights disable. История сохранится.",
+    source_help: "Для Claude Code и Kimi запускайте работу с доски. Для отдельных сессий нужен Codex CLI или Desktop с поддержкой хуков. Проверьте команды и подтвердите доверие в Codex, начните новую сессию в этом проекте и обновите Insights.",
+    observer_check: "Проверить ~/.codex/hooks.json",
+    observer_both: "Найдены обе записи BriefBoard. Доверие и запуск не проверены.",
+    observer_partial: "Найдена одна стандартная запись. Проверьте SessionStart и SessionEnd.",
+    observer_missing: "В стандартном файле не найдены обычные записи BriefBoard. Проверьте настройки Codex.",
+    observer_unknown: "Не удалось безопасно проверить файл. Проверьте хуки в Codex.",
+    observer_unavailable: "Для проверки хуков откройте локальную доску командой npx briefboard.",
     insights_period: "Период",
     insights_days: "Последние {n} дн.",
     insights_retained: "Весь сохранённый период",
@@ -2051,6 +2243,31 @@ const I18N = {
     hint_close: 'esc — 閉じる', brief_loading: 'ブリーフを読み込み中…', brief_error: 'エラー',
     brief_unavailable: 'サーバーに接続できません', meta_type: '種類', meta_status: 'ステータス',
     meta_created: '作成日', meta_closed: '終了日', meta_briefs: 'ブリーフ',
+    brief_create: "作成して指示書を書く",
+    brief_write: "指示書を書く",
+    brief_check: "保存した指示書を確認",
+    brief_what: "期待する結果",
+    brief_checks: "確認方法（1行に1つ、最大50項目）",
+    brief_scope: "制約（任意）",
+    brief_preview: "プレビュー",
+    brief_edit: "編集",
+    brief_save: "保存してオープンに移す",
+    brief_approve: "承認して着手可能にする",
+    brief_saved: "保存しました。承認前に内容を確認してください。ここではエージェントは起動しません。",
+    brief_work: "作業を開始",
+    brief_agents: "エージェントを選ぶ",
+    brief_manual: "差分を確認し、テストを実行してください。修正を依頼するか、自分でブランチをマージしてから承認します。レビュー結果だけではマージされません。",
+    brief_git: "ワーカーにはコミット済みのファイルが渡ります。必要なファイルをコミットし、.briefboard/ は Git の対象から外してください。",
+    brief_changed: "タスクまたは指示書が変わりました。カードを開き直してください。",
+    brief_unsafe: "書き込み権限を確認し、doc と doc/brief がリンクではないことを確認してください。",
+    brief_busy: "実行中のセッションが終わるまでお待ちください。",
+    brief_questions: "カードの質問に先に回答してください。",
+    brief_blocked: "承認前に依存先のタスクを完了してください。",
+    brief_exists: "指示書が既にあります。タスクを開き直してリンクを確認してください。",
+    brief_invalid: "結果と1〜50項目の確認方法を短いテキストで入力してください。",
+    brief_incomplete: "ファイルの見出しを確認し、Acceptance criteria にチェック項目を追加してください。",
+    brief_local: "指示書を作成するにはローカルで直接ボードを開いてください。",
+    brief_failed: "処理できませんでした。接続を確認し、カードを開き直して保存状況を確認してください。",
     meta_depends: '依存先', empty_depends: 'なし', dep_unknown: '存在しないタスク',
     dep_cancelled_hint: '前提タスクはキャンセル済み',
     awaiting_label: '回答待ち',
@@ -2071,6 +2288,42 @@ const I18N = {
     review_unplaced_hint: 'カードのブリーフに現存しない基準を指す行、またはこのバージョンのボードが読めないブロックです。',
     card_spent: '所要 {duration}',
     card_spent_hint: 'このタスクの全エージェントセッションの合計時間。+ は実行中のセッションがあることを示します',
+    agent_title: "エージェント",
+    agent_wait: "ツールを確認中…",
+    agent_worker: "実装担当",
+    agent_reviewer: "レビュー担当",
+    agent_manual: "自分でレビューする",
+    agent_off: "実装担当なし",
+    agent_yes: "検出済み",
+    agent_no: "PATH にありません",
+    agent_custom: "カスタムコマンド",
+    agent_labels: "モデル提供元（任意）",
+    agent_unknown: "不明",
+    agent_about: "各 CLI でログインしてください。検出ではバージョン、権限、ログイン状態を確認できません。",
+    agent_backend: "既存の設定に合わせてください。Claude Code で Kimi を使う場合は Moonshot を選びます。モデルは変更されません。",
+    agent_active: "このボードで有効",
+    agent_saved: "このプロジェクトに保存済み",
+    agent_ready: "担当を保存できます。実行はタスクから開始します。",
+    agent_empty: "エージェントは無効です。タスクの管理はできます。",
+    agent_insightsOn: "このプロジェクトで収集中です。記録された実行はインサイトで確認してください。",
+    agent_insightsOff: "このプロジェクトの収集は無効です。",
+    agent_insightsError: "インサイトで収集状況を確認してください。",
+    agent_observer: "Codex Desktop と CLI の観測にはフックの承認が必要です。Claude と Kimi はボードから実行した場合のみ記録できます。",
+    agent_save: "保存して有効化",
+    agent_disable: "このボードで無効化",
+    agent_confirm: "このプロジェクトの担当を置き換えて有効にしますか？ 今は実行しません。今後の実行ではコードが送信され、料金が発生する場合があります。",
+    agent_manualSetup: "独自コマンドは端末で BRIEFBOARD_WORKER_CMD または BRIEFBOARD_REVIEW_CMD を設定し、npx briefboard serve を実行してください。",
+    agent_readOnly: "担当の編集はセッション終了後にボードを停止し、プロジェクトのルートで npx briefboard を実行してください。",
+    agent_missing: "プロジェクト外に CLI をインストールし、PATH に追加してボードを再起動してください。",
+    agent_windows: "Windows では .exe が必要です。",
+    agent_repository: "Git を確認し、このリポジトリで最初のコミットを作成してください。",
+    agent_settings: "担当を読み込めません。npx briefboard agents で設定を確認してください。",
+    agent_moved: "実行ファイルが変わったか見つかりません。変更前に npx briefboard agents で確認してください。",
+    agent_local: "BriefBoard が表示したローカルアドレスで開いてください。",
+    agent_invalid: "利用できる担当を選んでください。",
+    agent_busy: "実行中のセッションが終了してからやり直してください。",
+    agent_stale: "設定が変わりました。エージェントを開き直して確認してください。",
+    agent_close: "閉じる",
     lang_switch_title: '言語を切り替え', reconnecting: '再接続中…',
     export_button: 'Excelエクスポート', xlsx_col_id: 'ID', xlsx_col_priority: '優先度', xlsx_col_title: 'タイトル',
     xlsx_col_description: '説明', xlsx_col_brief: 'ブリーフ', xlsx_col_status: 'ステータス',
@@ -2080,7 +2333,7 @@ const I18N = {
     return_failed: 'タスクをバックログに戻せませんでした',
     confirm_return_session: '{id}「{title}」をバックログに戻しますか?\n\nこのタスクではブリーフィングセッションが実行中で、停止されます。すでに書かれたもの — ブリーフ、質問と回答 — はすべて残るため、後でもう一度 Open にしてもブリーフィングをやり直す必要はありません。',
     confirm_start: 'タスク {id}「{title}」に着手しますか?\n\nエージェントセッションが開始されます。専用の git ブランチでコードを書き、コミットします。',
-    confirm_start_no_session: 'タスク {id}「{title}」を作業中にしますか？\n\nワーカーのコマンド（BRIEFBOARD_WORKER_CMD）が未設定のため、セッションは開始されません。エージェントを使うにはキャンセルし、npx briefboard agents で設定を確認してください。',
+    confirm_start_no_session: 'タスク {id}「{title}」を作業中にしますか？\n\nワーカーのコマンド（BRIEFBOARD_WORKER_CMD）が未設定のため、セッションは開始されません。エージェントを使うにはキャンセルし、タスクカードの「エージェントを選ぶ」をクリックするか、ターミナルで npx briefboard agents を実行してください。',
     start_failed: 'タスクに着手できませんでした',
     start_rolled_back: 'タスク {id} のセッションは開始されませんでした: {reason}。\n\nタスクは Ready に戻されました。実行中のものはありません。原因を解消してから、もう一度ドロップできます。詳細はセッションログにあります。',
     search_placeholder: 'タイトル・説明・ラベルを検索…',
@@ -2240,6 +2493,28 @@ const I18N = {
     view_storage: 'ストレージ', view_storage_title: 'ストレージの使用状況とディスク容量',
     view_insights: "インサイト",
     view_insights_title: "ローカルの成果と収集状況",
+    welcome_title: "はじめに",
+    welcome_skip: "今はスキップ",
+    welcome_tasks: "タスクを管理する",
+    welcome_tasks_hint: "エージェントなしで最初のタスクを作成します。",
+    welcome_agents: "AI エージェントを使う",
+    welcome_agents_hint: "実装とレビューの担当を選びます。",
+    welcome_insights: "Insights を見る",
+    welcome_insights_hint: "作業セッションをローカルに記録する方法を確認します。収集は任意です。",
+    disk_hint: "更新するとフォルダーを再計測します。サイズが不明な項目があると合計は不完全です。削除できる項目を確認してから選択してください。",
+    source_live: "このプロジェクトのボードの最終受信",
+    source_observer: "このプロジェクトの Codex フックの最終受信",
+    source_tools: "管理対象の実行で指定されたツール",
+    source_empty: "このレポートに該当イベントなし",
+    source_location: "活動のメタデータのみをローカルに保存します。既定の場所は ~/.briefboard/insights-v1 です。npx briefboard insights status で確認できます。",
+    source_disable: "プロジェクト ID を控えてから、このプロジェクトで npx briefboard insights disable を実行してください。履歴は残ります。",
+    source_help: "Claude Code と Kimi はボードから起動してください。直接のセッションはフック対応の Codex CLI または Desktop が必要です。Codex でコマンドを確認して信頼を許可し、このプロジェクトで新しいセッションを開始して Insights を更新します。",
+    observer_check: "~/.codex/hooks.json を確認",
+    observer_both: "両方の BriefBoard フック項目があります。信頼状態と実行は未確認です。",
+    observer_partial: "標準の項目が一つだけあります。SessionStart と SessionEnd を確認してください。",
+    observer_missing: "既定のファイルに標準の BriefBoard 項目が見つかりません。Codex の設定を確認してください。",
+    observer_unknown: "既定のファイルを安全に確認できませんでした。Codex のフックを確認してください。",
+    observer_unavailable: "フックを確認するには npx briefboard でローカルボードを開いてください。",
     insights_period: "期間",
     insights_days: "過去 {n} 日間",
     insights_retained: "保持期間の全記録",
@@ -3202,7 +3477,56 @@ const FIRST_TASK_CMD = 'node tools/task.mjs add --type feature --priority Major 
 // An error with no wording of its own is still shown, in the server's words:
 // silence is the bug being fixed here, and a future error the interface has
 // never heard of is exactly the case where silence costs most.
+let runningVersion = '';
+let welcomeOpen = false;
+let welcomeSkipped = false;
+const welcomeKey = 'briefboard.setup.dismissed';
+try { welcomeSkipped = localStorage.getItem(welcomeKey) === '1'; } catch { /* session only */ }
+
+function renderWelcome() {
+  const panel = document.getElementById('welcome');
+  const empty = !tasks.length && (!boardError || boardError === 'doc/backlog.md not found');
+  panel.hidden = currentView !== 'board' || !(welcomeOpen || (empty && !welcomeSkipped));
+  document.getElementById('welcome-toggle').setAttribute('aria-expanded', String(!panel.hidden));
+  if (!panel.hidden) {
+    document.getElementById('welcome-title').textContent =
+      t('welcome_title') + ' · BriefBoard' + (runningVersion ? ' ' + runningVersion : '');
+  }
+}
+
+function dismissWelcome() {
+  welcomeOpen = false;
+  welcomeSkipped = true;
+  try { localStorage.setItem(welcomeKey, '1'); } catch { /* session only */ }
+  renderWelcome();
+}
+
+document.getElementById('welcome-toggle').addEventListener('click', () => {
+  if (!document.getElementById('welcome').hidden) return dismissWelcome();
+  welcomeOpen = true;
+  showView('board');
+  document.querySelector('main').scrollTop = 0;
+  document.getElementById('welcome-tasks').focus();
+});
+document.getElementById('welcome-skip').addEventListener('click', () => {
+  dismissWelcome();
+  document.getElementById('welcome-toggle').focus();
+});
+document.getElementById('welcome-tasks').addEventListener('click', () => {
+  dismissWelcome();
+  openNewTask();
+});
+document.getElementById('welcome-agents').addEventListener('click', () => {
+  dismissWelcome();
+  window.openAgentCenter();
+});
+document.getElementById('welcome-insights').addEventListener('click', () => {
+  dismissWelcome();
+  showView('insights');
+});
+
 function renderBoardNote() {
+  renderWelcome();
   const note = document.getElementById('board-note');
   // It is the board's own note (T-0510): it is hidden along with the board when
   // the attention view is the visible region, and repainted by showView() on
@@ -3257,6 +3581,7 @@ function render() {
   // header filter and an open card's editor are repainted from the same render.
   renderLabelFilter();
   refreshOpenTaskLabels();
+  refreshOpenTaskState();
 }
 
 // ---------- modals ----------
@@ -3769,6 +4094,7 @@ function closingContentHtml(task, state) {
 function paintClosingBlock(overlay, task) {
   const box = overlay.querySelector('[data-closing]');
   if (!box) return;
+  overlay._closingBusy = sessionState(task.id) === 'running';
   const state = gitStateById.get(task.id) || { git: 'pending' };
   // A card can leave those statuses with its dialog open: `rework` sends one to
   // In Progress (T-0329). Past them the block has nothing to offer — and would
@@ -3812,7 +4138,7 @@ async function loadClosingBlock(overlay, task) {
   } catch {
     gitStateById.set(task.id, { git: 'failed' });
   }
-  paintClosingBlock(overlay, task);
+  paintClosingBlock(overlay, overlay._task || task);
 }
 
 function copyClosingCommand(button, box) {
@@ -3920,6 +4246,138 @@ async function removeTaskWorktree(overlay, task) {
   }
 }
 
+function briefControls(task) {
+  const count = (task.briefs || []).length;
+  if (((task.status === 'backlog' || task.status === 'open') && !count) ||
+      (task.status === 'open' && count === 1 && task.briefs[0] === task.id + '-01')) {
+    return '<div class="form-actions"><button class="tf-btn primary" data-prepare>' +
+      t(count ? 'brief_check' : 'brief_write') + '</button></div>';
+  }
+  if (task.status === 'review') return '<p>' + t('brief_manual') + '</p>';
+  if (task.status !== 'ready') return '';
+  const pick = typeof globalThis.openAgentCenter === 'function'
+    ? '<button class="tf-btn" data-pick-agent>' + t('brief_agents') + '</button>' : '';
+  return '<p>' + t('brief_git') + '</p><div class="form-actions">' + pick +
+    '<button class="tf-btn primary" data-work>' + t('brief_work') + '</button></div>';
+}
+
+function openManualBrief(task) {
+  const saved = (task.briefs || []).length > 0;
+  const overlay = openModal(`
+    <h2>${esc(task.id)} · ${esc(task.title)}</h2>
+    <div data-fields>
+      <form class="task-form">
+        <label for="draft-outcome">${t('brief_what')}</label>
+        <textarea id="draft-outcome" required maxlength="2000">${esc((task.description || '').slice(0, 2000))}</textarea>
+        <label for="draft-criteria">${t('brief_checks')}</label>
+        <textarea id="draft-criteria" required maxlength="3000"></textarea>
+        <label for="draft-scope">${t('brief_scope')}</label>
+        <textarea id="draft-scope" maxlength="1000"></textarea>
+        <div class="form-actions">
+          <button type="submit" class="tf-btn primary">${t('brief_preview')}</button>
+        </div>
+      </form>
+    </div>
+    <div data-preview hidden>
+      <pre tabindex="0" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+      <p data-saved>${t('brief_saved')}</p>
+      <div class="form-actions">
+        <button class="tf-btn" data-edit>${t('brief_edit')}</button>
+        <button class="tf-btn primary" data-accept></button>
+      </div>
+    </div>
+    <p class="form-error" role="alert"></p>`);
+  const el = (selector) => overlay.querySelector(selector);
+  const fields = el('[data-fields]');
+  const preview = el('[data-preview]');
+  const edit = el('[data-edit]');
+  const accept = el('[data-accept]');
+  const error = el('[role=alert]');
+  let draft, revision, busy = false;
+  const active = () => modals[modals.length - 1] === overlay;
+
+  async function request(action, more = {}) {
+    const response = await fetch('/api/task/' + encodeURIComponent(task.id) + '/brief-draft', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, ...more }),
+    });
+    const data = await response.json();
+    if (!response.ok) {
+      const reasons = {
+        changed: 'brief_changed', 'bad-status': 'brief_changed', 'unsafe-folder': 'brief_unsafe',
+        'already-running': 'brief_busy', questions: 'brief_questions', blocked: 'brief_blocked',
+        'brief-exists': 'brief_exists', incomplete: 'brief_incomplete',
+      };
+      error.textContent = t(response.status === 403 ? 'brief_local' :
+        response.status === 400 ? 'brief_invalid' : reasons[data.reason] || writeErrorKey(response.status, 'brief_failed'));
+      return null;
+    }
+    return data;
+  }
+
+  async function run(action) {
+    if (busy) return;
+    busy = true;
+    error.textContent = '';
+    accept.disabled = edit.disabled = el('[type=submit]').disabled = true;
+    try {
+      if (action === 'approve') {
+        if (await request(action, { revision })) {
+          await load();
+          if (active()) {
+            closeTop();
+            openTask(task.id);
+          }
+        }
+        return;
+      }
+      if (action === 'save') {
+        if (!await request(action, { ...draft, revision })) return;
+        // Re-read the actual linked file. A preview is never approval.
+        action = 'read';
+        preview.hidden = true;
+      }
+      const result = await request(action, action === 'preview' ? draft : {});
+      if (!result || !active()) return;
+      revision = result.revision;
+      fields.hidden = true;
+      preview.hidden = false;
+      el('pre').textContent = result.text;
+      const reviewing = action === 'read';
+      edit.hidden = reviewing;
+      el('[data-saved]').hidden = !reviewing;
+      accept.textContent = t(reviewing ? 'brief_approve' : 'brief_save');
+      accept.onclick = () => run(reviewing ? 'approve' : 'save');
+      el('pre').focus();
+    } catch {
+      error.textContent = t('brief_failed');
+    } finally {
+      accept.disabled = edit.disabled = el('[type=submit]').disabled = false;
+      busy = false;
+    }
+  }
+
+  edit.onclick = () => {
+    preview.hidden = true;
+    fields.hidden = false;
+    error.textContent = '';
+    el('#draft-outcome').focus();
+  };
+  el('form').onsubmit = (event) => {
+    event.preventDefault();
+    if (busy) return;
+    draft = {
+      outcome: el('#draft-outcome').value,
+      criteria: el('#draft-criteria').value,
+      scope: el('#draft-scope').value,
+    };
+    run('preview');
+  };
+  fields.hidden = saved;
+  if (saved) run('read');
+  else el('#draft-outcome').focus();
+}
+
 function openTask(id) {
   const task = tasks.find((x) => x.id === id);
   if (!task) return;
@@ -3935,11 +4393,12 @@ function openTask(id) {
       <span class="status-chip" style="background:${color}">${esc(label)}</span>
     </div>
     <h2>${esc(task.title)}</h2>
+    <div data-brief-controls>${briefControls(task)}</div>
     <dl class="meta">
       <dt>${t('meta_type')}</dt><dd>${esc(task.type)}</dd>
-      <dt>${t('meta_status')}</dt><dd style="color:${color}">${esc(task.status)}</dd>
+      <dt>${t('meta_status')}</dt><dd data-task-status style="color:${color}">${esc(task.status)}</dd>
       <dt>${t('meta_created')}</dt><dd>${esc(task.created || '—')}</dd>
-      <dt>${t('meta_closed')}</dt><dd>${esc(task.closed || '—')}</dd>
+      <dt>${t('meta_closed')}</dt><dd data-task-closed>${esc(task.closed || '—')}</dd>
       <dt>${t('meta_briefs')}</dt><dd>${
         task.briefs.length
           ? task.briefs.map((b) => `<span class="brief-link" data-brief="${esc(b)}">${esc(b)}</span>`).join('')
@@ -3955,23 +4414,72 @@ function openTask(id) {
     </dl>
     ${watchdogNoteHtml(task)}
     <div data-session-area>${sessionAreaHtml(task)}</div>
-    ${costBlockHtml(task.id)}
-    ${closingBlockHtml(task)}
+    <div data-task-cost>${costBlockHtml(task.id)}</div>
+    <div data-task-closing>${closingBlockHtml(task)}</div>
     <div class="desc">${task.description ? md(task.description) : `<span class="empty">${t('empty_desc')}</span>`}</div>
     ${task.awaitingAnswer ? answerFormHtml(task) : ''}
     <div class="hint">${t('hint_close')}</div>`);
   // The dialog's own copy of the task, kept so the session area can be repainted
   // in place while the dialog stays open (see refreshOpenTaskSessions).
   overlay._task = task;
+  overlay._drawnStatus = task.status;
   loadClosingBlock(overlay, task);
   if (task.awaitingAnswer) wireAnswerForm(overlay, task.id);
   overlay.querySelectorAll('[data-brief]').forEach((el) =>
     el.addEventListener('click', () => openBrief(el.dataset.brief))
   );
+  wireBriefControls(overlay, task);
   wireLabelEditor(overlay, task);
   wireSessionArea(overlay, task);
   if (hasProfiles) wireProfileSelect(overlay);
   wireDependencyLinks(overlay);
+}
+
+function wireBriefControls(overlay, task) {
+  const id = task.id;
+  overlay.querySelector('[data-prepare]')?.addEventListener('click', () => {
+    closeTop();
+    openManualBrief(task);
+  });
+  overlay.querySelector('[data-pick-agent]')?.addEventListener('click', () => {
+    closeTop();
+    globalThis.openAgentCenter();
+  });
+  overlay.querySelector('[data-work]')?.addEventListener('click', async () => {
+    if (await startReadyTask(id) && modals[modals.length - 1] === overlay) closeTop();
+  });
+}
+
+// The worker can submit while its log is open. Update only read-only fields
+// and actions in the existing card, keeping label and answer drafts intact.
+function refreshOpenTaskState() {
+  for (const overlay of modals) {
+    if (!overlay._task) continue;
+    const task = tasks.find((x) => x.id === overlay._task.id);
+    if (!task) continue;
+    if (task.description !== overlay._task.description) {
+      overlay.querySelector('.desc').innerHTML = task.description
+        ? md(task.description) : '<span class="empty">' + t('empty_desc') + '</span>';
+    }
+    overlay._task = task;
+    if (task.status === overlay._drawnStatus) continue;
+    overlay._drawnStatus = task.status;
+    const chip = overlay.querySelector('.status-chip');
+    chip.textContent = statusLabel(task.status);
+    chip.style.background = STATUS_COLOR[task.status];
+    const status = overlay.querySelector('[data-task-status]');
+    status.textContent = task.status;
+    status.style.color = STATUS_COLOR[task.status];
+    overlay.querySelector('[data-task-closed]').textContent = task.closed || '—';
+    overlay.querySelector('[data-brief-controls]').innerHTML = briefControls(task);
+    wireBriefControls(overlay, task);
+    overlay.querySelector('[data-session-area]').innerHTML = sessionAreaHtml(task);
+    wireSessionArea(overlay, task);
+    overlay.querySelector('[data-task-closing]').innerHTML = closingBlockHtml(task);
+    overlay._closingBusy = undefined;
+    gitStateById.delete(task.id);
+    loadClosingBlock(overlay, task);
+  }
 }
 
 // ---------- the sessions started from the card's dialog ----------
@@ -4154,6 +4662,12 @@ function refreshOpenTaskSessions() {
     if (!area) continue;
     area.innerHTML = sessionAreaHtml(overlay._task);
     wireSessionArea(overlay, overlay._task);
+    overlay.querySelector('[data-task-cost]').innerHTML = costBlockHtml(overlay._task.id);
+    const busy = sessionState(overlay._task.id) === 'running';
+    if (CLOSING_STATUSES.includes(overlay._task.status) &&
+        overlay._closingBusy !== undefined && overlay._closingBusy !== busy) {
+      paintClosingBlock(overlay, overlay._task);
+    }
   }
 }
 
@@ -4549,6 +5063,151 @@ async function openBrief(briefId) {
   } catch {
     overlay.querySelector('.panel').innerHTML = `<div class="empty">${t('brief_unavailable')}</div>`;
   }
+}
+
+// ---------- agent setup ----------
+function agentSaveError(code) {
+  const labels = { git: 'repository' };
+  const key = Object.hasOwn(labels, code) ? labels[code] : code;
+  return t('agent_' + key) || t('agent_settings');
+}
+
+// The browser chooses a tool and an optional label, never a command or a path.
+async function openAgentCenter() {
+  const label = key => t('agent_' + key);
+  const overlay = openModal('<h2>' + esc(label('title')) + '</h2><div class="agent-center"></div>');
+  const panel = overlay.querySelector('.agent-center');
+  function add(parent, tag, text) {
+    const node = document.createElement(tag);
+    if (text) node.textContent = text;
+    parent.appendChild(node);
+    return node;
+  }
+  function button(parent, id, key, action) {
+    const btn = add(parent, 'button', label(key));
+    btn.type = 'button';
+    btn.id = id;
+    btn.className = 'tf-btn';
+    btn.addEventListener('click', action);
+    return btn;
+  }
+  const notice = add(panel, 'p', label('wait'));
+  notice.setAttribute('role', 'status');
+  const content = add(panel, 'div');
+  const actions = add(panel, 'div');
+  actions.className = 'storage-actions';
+  const info = add(panel, 'div');
+  button(panel, 'agents-close', 'close', closeTop);
+  async function renderAgents() {
+    const res = await fetch('/api/agents', { cache: 'no-store' });
+    if (!res.ok) {
+      notice.textContent = label(res.status === 403 ? 'local' : 'settings');
+      return;
+    }
+    const state = await res.json();
+    if (!overlay.isConnected) return;
+    content.replaceChildren();
+    actions.replaceChildren();
+    info.replaceChildren();
+    const names = { codex: 'Codex CLI', claude: 'Claude Code', kimi: 'Kimi CLI' };
+    const tools = Object.keys(names);
+    const roles = ['worker', 'reviewer'];
+    function detail(role, selection) {
+      if (!selection) return label(role === 'worker' ? 'off' : 'manual');
+      const [tool, provider] = selection.split(':');
+      return names[tool] + (provider ? ' (' + provider + ')' : '');
+    }
+    function summary(title, saved) {
+      add(content, 'strong', label(title));
+      add(content, 'p', roles.map(role => {
+        const name = title === 'active' && state[role] && !saved[role] ? label('custom') : detail(role, saved[role]);
+        return label(role) + ' · ' + name;
+      }).join(' / '));
+    }
+    add(content, 'p', tools.map(tool => names[tool] + ' · ' + label(state.detected.includes(tool) ? 'yes' : 'no')).join(' / '));
+    add(content, 'p', label('about'));
+    if (!state.detected.length || state.windows) {
+      add(content, 'p', (state.detected.length ? '' : label('missing') + ' ') + (state.windows ? label('windows') : ''));
+    }
+    if (Object.keys(state.saved).length) summary('saved', state.saved);
+    if (state.worker || state.reviewer) summary('active', state.active);
+    else if (state.detected.length && state.repository) add(content, 'p', label('empty'));
+    const editable = state.editable && state.repository && state.detected.length;
+    notice.textContent = label(state.invalid ? 'settings' : !state.editable ? 'readOnly' :
+      !state.repository ? 'repository' : state.moved ? 'moved' : !editable ? 'empty' : 'ready');
+    const selected = {};
+    let saving = false;
+    async function apply(disable) {
+      if (saving) return;
+      const body = { revision: state.revision, confirm: true };
+      if (disable) body.disable = true;
+      else {
+        for (const role of roles) {
+          const { tool, provider } = selected[role];
+          if (tool.value) body[role] = tool.value + (provider.value ? ':' + provider.value : '');
+        }
+        if (!body.worker && !body.reviewer) {
+          notice.textContent = label('invalid');
+          return;
+        }
+        if (!confirm(label('confirm'))) return;
+      }
+      saving = true;
+      try {
+        const result = await fetch('/api/agents', {
+          method: 'POST', headers: { 'Content-Type': 'application/json', 'X-BriefBoard-Action': 'agent-presets' },
+          body: JSON.stringify(body),
+        });
+        if (!result.ok) {
+          const reason = await result.json();
+          notice.textContent = agentSaveError(reason.error);
+          return;
+        }
+        await load();
+        refreshOpenTaskSessions();
+        await renderAgents();
+      } catch {
+        notice.textContent = label('settings');
+      } finally { saving = false; }
+    }
+    if (editable) {
+      function field(parent, title, id, values, value) {
+        const select = add(add(parent, 'label', title), 'select');
+        select.id = id;
+        for (const [key, name] of Object.entries(values)) {
+          const option = add(select, 'option', name);
+          option.value = key;
+          option.selected = key === value;
+        }
+        return select;
+      }
+      for (const role of roles) {
+        const row = add(content, 'div');
+        row.className = 'agent-row';
+        const [current, backend = ''] = (state.saved[role] || '').split(':');
+        const options = { '': detail(role, null) };
+        for (const tool of state.detected) options[tool] = names[tool];
+        const tool = field(row, label(role), 'agent-' + role, options, current);
+        const provider = field(row, label('labels'), 'provider-' + role, {
+          '': label('unknown'), openai: 'OpenAI', anthropic: 'Anthropic', moonshot: 'Moonshot / Kimi',
+          'openai-compatible': 'OpenAI-compatible', local: 'Local', custom: 'Custom',
+        }, tool.value ? backend : '');
+        provider.disabled = !tool.value;
+        tool.addEventListener('change', () => {
+          provider.value = '';
+          provider.disabled = !tool.value;
+        });
+        selected[role] = { tool, provider };
+      }
+      add(content, 'p', label('backend'));
+      button(actions, 'agents-save', 'save', () => apply(false)).classList.add('storage-refresh');
+    }
+    if (state.canDisable) button(actions, 'agents-disable', 'disable', () => apply(true));
+    add(info, 'p', label('manualSetup'));
+    add(info, 'p', label(state.enrolled === null ? 'insightsError' : state.enrolled ? 'insightsOn' : 'insightsOff'));
+    add(info, 'p', label('observer'));
+  }
+  try { await renderAgents(); } catch { notice.textContent = label('settings'); }
 }
 
 // ---------- local storage inventory ----------
@@ -5211,6 +5870,36 @@ function renderInsightsTask() {
   }
 }
 
+function addSourceDiagnostics(health, activity, enrolled) {
+  if (activity) {
+    insightsDefinitionList(health, [
+      ['source_live', activity.live ? storageDate(activity.live) : t('source_empty')],
+      ['source_observer', activity.observer ? storageDate(activity.observer) : t('source_empty')],
+      ['source_tools', activity.declared.join(', ') || t('storage_unknown')],
+    ]);
+  }
+  if (enrolled) health.appendChild(storageElement('p', 'storage-note', t('insights_project') + ' ID · ' + enrolled));
+  for (const key of ['source_location', ...(enrolled ? ['source_disable'] : []), 'source_help']) {
+    health.appendChild(storageElement('p', 'storage-note', t(key)));
+  }
+  const check = health.appendChild(storageElement('button', 'tf-btn', t('observer_check')));
+  check.type = 'button';
+  const result = health.appendChild(storageElement('p', 'storage-note'));
+  result.setAttribute('role', 'status');
+  check.addEventListener('click', async () => {
+    check.disabled = true;
+    result.textContent = t('insights_loading');
+    try {
+      const response = await fetch('/api/observer-setup', {
+        headers: { 'X-BriefBoard-Check': 'codex' }, cache: 'no-store', signal: AbortSignal.timeout(5000),
+      });
+      const { status } = await response.json();
+      result.textContent = t('observer_' + status) || t('observer_unknown');
+    } catch { result.textContent = t('observer_unknown'); }
+    finally { check.disabled = false; }
+  });
+}
+
 function renderInsights() {
   for (const [node, label] of [
     ['heading', 'view_insights'], ['days-label', 'insights_period'], ['project-label', 'insights_project'],
@@ -5258,6 +5947,7 @@ function renderInsights() {
     ['insights_dropped', insightsNumber(collector.dropped)],
     ['insights_damaged', insightsNumber(collector.malformed) + ' / ' + insightsNumber(collector.uncommitted)],
   ]);
+  addSourceDiagnostics(health, insightsData.sourceActivity, currentProject);
   const healthNote = insightsHasGaps(collector) ? 'insights_partial' : 'insights_scope';
   health.appendChild(storageElement('p', 'storage-note', t(healthNote)));
   const links = health.appendChild(storageElement('div', 'storage-actions insights-links'));
@@ -7001,6 +7691,7 @@ function newTaskFormHtml(labels) {
       <div class="form-error" id="nt-error" role="alert"></div>
       <div class="form-actions">
         <button type="submit" class="tf-btn primary" id="nt-submit">${t('create_button')}</button>
+        <button type="submit" class="tf-btn" id="nt-brief">${t('brief_create')}</button>
         <button type="button" class="tf-btn" id="nt-cancel">${t('cancel_button')}</button>
       </div>
     </form>
@@ -7053,7 +7744,7 @@ function writeErrorKey(status, failedKey) {
   return status === 503 ? 'busy_retry' : failedKey;
 }
 
-async function submitNewTask(overlay) {
+async function submitNewTask(overlay, prepare = false) {
   const titleEl = overlay.querySelector('#nt-title');
   const errorEl = overlay.querySelector('#nt-error');
   const title = String(titleEl.value || '').trim();
@@ -7090,6 +7781,14 @@ async function submitNewTask(overlay) {
       errorEl.textContent = t(writeErrorKey(r.status, 'create_failed'));
       return;
     }
+    if (prepare) {
+      const { id } = await r.json();
+      if (modals[modals.length - 1] === overlay) {
+        closeTop();
+        openManualBrief({ id, title, description: payload.description });
+      }
+      return;
+    }
     // Success: close and re-render nothing by hand - the server's write to
     // doc/backlog.md fires the SSE "changed" event and load() refreshes the
     // board, exactly as the drag&drop cancel flow does.
@@ -7106,7 +7805,7 @@ function openNewTask() {
   const form = overlay.querySelector('#new-task-form');
   form.addEventListener('submit', (e) => {
     e.preventDefault();
-    submitNewTask(overlay);
+    submitNewTask(overlay, e.submitter?.id === 'nt-brief');
   });
   overlay.querySelector('#nt-cancel').addEventListener('click', () => closeTop());
   return overlay;
@@ -7187,6 +7886,15 @@ document.getElementById('exit-board').addEventListener('click', exitBoard);
 // the live/reconnect indicator. Called once at load and again on every
 // language switch.
 function applyStaticLabels() {
+  const welcome = document.getElementById('welcome-toggle');
+  welcome.title = t('welcome_title');
+  welcome.setAttribute('aria-label', welcome.title);
+  document.getElementById('welcome-skip').textContent = t('welcome_skip');
+  document.getElementById('disk-hint').textContent = t('disk_hint');
+  for (const key of ['tasks', 'agents', 'insights']) {
+    document.getElementById('welcome-' + key + '-label').textContent = t('welcome_' + key);
+    document.getElementById('welcome-' + key + '-hint').textContent = t('welcome_' + key + '_hint');
+  }
   document.querySelector('[data-type="all"]').textContent = t('filter_all');
   document.querySelector('[data-type="feature"]').textContent = t('filter_feature');
   document.querySelector('[data-type="bug"]').textContent = t('filter_bug');
@@ -7205,6 +7913,7 @@ function applyStaticLabels() {
   document.getElementById('new-task-label').textContent = newTaskLabel;
   newTaskBtn.title = newTaskLabel;
   newTaskBtn.setAttribute('aria-label', newTaskLabel);
+  document.getElementById('agent-center').textContent = t('agent_title');
   const langSelect = document.getElementById('lang-toggle');
   langSelect.value = lang;
   const langTitle = t('lang_switch_title');
@@ -7246,6 +7955,7 @@ function setLang(next) {
   }
   if (currentView === 'insights') renderInsights();
 }
+document.getElementById('agent-center').addEventListener('click', openAgentCenter);
 document.getElementById('lang-toggle').addEventListener('change', (e) => setLang(e.target.value));
 // Apply the language resolved at load (default 'en' or the stored choice) to the
 // <html lang> attribute, matching what setLang() does on every later switch.
@@ -7723,41 +8433,47 @@ function attachStartDropZone(col) {
     e.preventDefault();
     col.classList.remove('drop-target');
     const id = e.dataTransfer.getData('text/plain');
-    const task = tasks.find((x) => x.id === id);
-    // Client-side checks are just a UX guard against a stale drag; the server
-    // re-validates both the status and the dependencies and is the source of truth.
-    if (!task || !DRAG_STARTABLE.includes(task.status) || blockingIdsFor(task).length) return;
-    const key = sessionsConfigured.worker ? 'confirm_start' : 'confirm_start_no_session';
-    if (!confirm(tFill(key, { id: task.id, title: task.title }))) return;
-    try {
-      const r = await fetch('/api/task/' + encodeURIComponent(id) + '/start', { method: 'POST' });
-      if (!r.ok) {
-        alert(t(writeErrorKey(r.status, 'start_failed')));
-        return;
-      }
-      // The transition succeeded, but since T-0325 it can be UNDONE by the same
-      // request: a dispatch that reached no session puts the task back to
-      // `ready`. The user then watches the card travel to In Progress and snap
-      // back, and without this reads a correct answer as the board losing their
-      // drop. The reason is in the body they never see.
-      //
-      // Keyed on `rolledBack`, NOT on "the session did not start". `disabled` —
-      // no worker command configured — answers a 200 that started nothing and
-      // leaves the task In Progress ON PURPOSE: that drop is a person taking the
-      // task by hand, which is the board's other supported way of working. A
-      // message keyed on the session would fire there and tell them the opposite
-      // of what happened.
-      const data = await r.json().catch(() => ({}));
-      if (data && data.rolledBack) {
-        alert(settingsRefusalMessage(data.session) || tFill('start_rolled_back', { id: id, reason: data.session }));
-        return;
-      }
-      // Success: don't touch the DOM here - the SSE "changed" event fires once
-      // the server has written doc/backlog.md, and load() re-renders the board.
-    } catch {
-      alert(t('start_failed'));
-    }
+    await startReadyTask(id);
   });
+}
+
+async function startReadyTask(id) {
+  const task = tasks.find((x) => x.id === id);
+  // Client-side checks are just a UX guard against a stale drag; the server
+  // re-validates both the status and the dependencies and is the source of truth.
+  if (!task || !DRAG_STARTABLE.includes(task.status) || blockingIdsFor(task).length) return;
+  const key = sessionsConfigured.worker ? 'confirm_start' : 'confirm_start_no_session';
+  if (!confirm(tFill(key, { id: task.id, title: task.title }))) return;
+  try {
+    const r = await fetch('/api/task/' + encodeURIComponent(id) + '/start', { method: 'POST' });
+    if (!r.ok) {
+      alert(t(writeErrorKey(r.status, 'start_failed')));
+      return;
+    }
+    // The transition succeeded, but since T-0325 it can be UNDONE by the same
+    // request: a dispatch that reached no session puts the task back to
+    // `ready`. The user then watches the card travel to In Progress and snap
+    // back, and without this reads a correct answer as the board losing their
+    // drop. The reason is in the body they never see.
+    //
+    // Keyed on `rolledBack`, NOT on "the session did not start". `disabled` —
+    // no worker command configured — answers a 200 that started nothing and
+    // leaves the task In Progress ON PURPOSE: that drop is a person taking the
+    // task by hand, which is the board's other supported way of working. A
+    // message keyed on the session would fire there and tell them the opposite
+    // of what happened.
+    const data = await r.json().catch(() => ({}));
+    if (data && data.rolledBack) {
+      alert(settingsRefusalMessage(data.session) || tFill('start_rolled_back', { id: id, reason: data.session }));
+      return;
+    }
+    // Success: don't touch the DOM here - the SSE "changed" event fires once
+    // the server has written doc/backlog.md, and load() re-renders the board.
+  } catch {
+    alert(t('start_failed'));
+    return;
+  }
+  return true;
 }
 
 // ---------- drag & drop back into Backlog (open -> backlog, T-0141) ----------
@@ -7848,6 +8564,7 @@ async function load() {
     // this snapshot; overwriting with it would be a step backwards.
     if (version >= 0 && version < boardVersion) return;
     tasks = data.tasks || [];
+    runningVersion = r.headers?.get?.('X-BriefBoard-Version') || '';
     boardError = typeof data.error === 'string' && data.error ? data.error : null;
     boardVersion = version;
     sessionsConfigured =

@@ -466,7 +466,7 @@ does not touch are left alone — no repo-wide sweeps.
 ## Documentation: English in the task, translations at release
 
 A task updates **only the English documents** — `README.md` and
-`doc/guide/guide.en.md`. `README.ru.md`, `README.ja.md`, `doc/guide/guide.ru.md`
+`doc/guide/guide.en.md`. `doc/locales/README.ru.md`, `doc/locales/README.ja.md`, `doc/guide/guide.ru.md`
 and `doc/guide/guide.ja.md` are not touched in tasks; they are brought in line
 with English in a single pass per release, as a mandatory step of the
 maintainer's release checklist (`RELEASING.md`, kept in the development repo).

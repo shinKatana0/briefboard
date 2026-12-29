@@ -115,6 +115,13 @@ function dialog({
       openTask('T-0001');
       var overlay = modals[modals.length - 1];
       var box = overlay.querySelector('[data-closing]');
+      updateCard = function (status, running) {
+        tasks = [{ ...overlay._task, status: status, description: 'Report updated.' }];
+        sessionsById = running ? new Map([['T-0001', { id: 'T-0001', status: 'running' }]]) : new Map();
+        refreshOpenTaskState();
+        refreshOpenTaskSessions();
+      };
+      field = function (selector) { return overlay.querySelector(selector); };
       probe = function () {
         function slot(sel) { var el = box.querySelector(sel); return el ? el.textContent : null; }
         return {
@@ -988,5 +995,37 @@ describe('the state line reads the same verdict as the button (T-0425)', () => {
       assert.match(line, expected, language);
       assert.ok(!/said nothing about whether/.test(line), `${language} borrows English: ${line}`);
     }
+  });
+});
+
+describe('open task follows the worker and reviewer', () => {
+  it('switches to Review in place without submitting or replacing inputs', async () => {
+    const sandbox = dialog({ status: 'in_progress', state: UNMERGED, sessionsConfigured: { orchestrator: true } });
+    await flush();
+    const draft = sandbox.field('[data-label-area]');
+    draft.innerHTML = 'unsaved label';
+    sandbox.updateCard('review', true);
+    await flush();
+    assert.equal(sandbox.field('[data-task-status]').textContent, 'review');
+    assert.match(sandbox.field('.desc').innerHTML, /Report updated/);
+    assert.doesNotMatch(sandbox.field('[data-session-area]').innerHTML, /data-resume-session/);
+    assert.match(sandbox.probe().html, /data-closing-rework disabled/);
+    sandbox.updateCard('review', false);
+    assert.match(sandbox.field('[data-session-area]').innerHTML, /data-review-session/);
+    assert.match(sandbox.probe().html, /data-closing-rework>/);
+    assert.match(sandbox.probe().html, /data-closing-accept disabled/);
+    assert.equal(sandbox.field('[data-label-area]').innerHTML, 'unsaved label');
+    assert.ok(!sandbox.fetch.calls.some((c) => c.init?.method === 'POST'));
+  });
+
+  it('removes closing actions during rework and rechecks Git when resubmitted', async () => {
+    const sandbox = dialog({ status: 'review', state: UNMERGED });
+    await flush();
+    sandbox.updateCard('in_progress', true);
+    assert.equal(sandbox.field('[data-task-closing]').innerHTML, '');
+    sandbox.updateCard('review', false);
+    await flush();
+    assert.equal(sandbox.fetch.calls.filter((c) => c.url === '/api/git/T-0001').length, 2);
+    assert.match(sandbox.probe().html, /data-closing-accept disabled/);
   });
 });

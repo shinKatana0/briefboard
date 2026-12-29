@@ -1,7 +1,7 @@
 {
   "name": "briefboard",
-  "version": "0.8.0",
-  "description": "A local board for AI coding agents. Track tasks, run Codex, Claude Code or Kimi in your Git project, and review changes before merging.",
+  "version": "0.8.1",
+  "description": "A local board for Git projects. Write tasks in your browser, run Codex, Claude Code or Kimi, and review changes before merging.",
   "license": "MIT",
   "author": "briefboard contributors",
   "keywords": [
@@ -36,6 +36,8 @@
     "AGENTS.md",
     "CLAUDE.md",
     "README.md",
+    "doc/locales/README.ru.md",
+    "doc/locales/README.ja.md",
     "LICENSE"
   ],
   "engines": {

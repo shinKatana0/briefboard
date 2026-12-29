@@ -2539,7 +2539,7 @@ function createSessionRunner({
   const setupBudget = normalizeCap(setupTimeoutMs, SETUP_TIMEOUT_MS);
 
   const profiles = parseProfiles(profilesRaw);
-  const managedAttribution = parseManagedAttribution(insightsAttribution);
+  let managedAttribution = parseManagedAttribution(insightsAttribution);
   const tokensMode = parseTokensMode(tokensModeRaw, logger);
   // Both declarations are reported at start-up even when the other one is
   // already broken, so one restart shows every mistake in the pair.
@@ -4165,6 +4165,23 @@ function createSessionRunner({
 
   return {
     swept,
+    // Preserve this runner's registry, log history and resource limits. A
+    // dispatch holds its claim until a child replaces it, so neither the
+    // command nor the attribution can change half way through a launch.
+    applyAgentPresets(env, persist) {
+      if (claims.size || children.size) return 'busy';
+      if (!loopback || workerCommand || orchestratorCommand || command || setupCommand) return 'readOnly';
+      const options = { loopback, logger, profiles };
+      const worker = compileTemplate(env.BRIEFBOARD_WORKER_CMD, envNames.worker, options);
+      const reviewer = compileTemplate(env.BRIEFBOARD_REVIEW_CMD, envNames.orchestrator, options);
+      if ((env.BRIEFBOARD_WORKER_CMD && !worker.argv) || (env.BRIEFBOARD_REVIEW_CMD && !reviewer.argv)) return 'invalid';
+      const attribution = parseManagedAttribution(env.BRIEFBOARD_INSIGHTS_ATTRIBUTION);
+      persist();
+      templates.worker = worker;
+      templates.orchestrator = reviewer;
+      managedAttribution = attribution;
+      return null;
+    },
     get enabled() {
       return templates.briefing.argv !== null;
     },

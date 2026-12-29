@@ -71,6 +71,7 @@ const BLANKED = "''";
  * has judged is a failure rather than a default.
  */
 const ALLOWED = new Map([
+  ['briefControls(task)', 'Task fields only choose a branch. All markup consists of fixed buttons and static translations.'],
   // --- composed fragments: a local holding markup this scan has already read
   ['innerHTML', 'openModal\'s parameter — the dialog body its caller composed'],
   ['actions', 'closingContentHtml: closingActionHtml() output'],

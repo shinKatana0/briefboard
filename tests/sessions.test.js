@@ -224,7 +224,7 @@ describe('parseCommandTemplate — argv split without a shell', () => {
 // having written nothing. What is shipped for copying has to carry the list.
 describe('the shipped command templates grant tools explicitly', () => {
   const DOCS = [
-    'README.md', 'README.ru.md', 'README.ja.md',
+    'README.md', 'doc/locales/README.ru.md', 'doc/locales/README.ja.md',
     'doc/guide/guide.en.md', 'doc/guide/guide.ru.md', 'doc/guide/guide.ja.md',
   ];
   const TAIL = "' \\\n  node server/server.js";

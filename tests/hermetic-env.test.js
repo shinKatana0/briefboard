@@ -46,6 +46,7 @@ const POLLUTED = {
   BRIEFBOARD_REVIEW_CMD: 'node -e "0"',
   BRIEFBOARD_SESSION_CMD: 'node -e "0"',
   BRIEFBOARD_SESSION_MAX: '9',
+  BRIEFBOARD_SETUP_UI: '1',
   BRIEFBOARD_SETUP_CMD: 'node -e "0"',
   BRIEFBOARD_STORAGE_ALERTS: 'not a trusted alert configuration',
   BRIEFBOARD_STORAGE_ROOTS: 'not a trusted storage configuration',

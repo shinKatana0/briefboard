@@ -44,9 +44,7 @@ Linux validation runs the whole suite in a Debian container. Platform-specific t
 
 ## 3. Installation
 
-There are two ways to get started. Pick (a) if you want to add briefboard to an
-existing project; pick (b) if you want to work inside the briefboard repository
-itself.
+[First task, agent setup and manual review](start.en.md) · `npx briefboard`
 
 ### (a) `npx briefboard init`
 
