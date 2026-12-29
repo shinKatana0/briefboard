@@ -71,6 +71,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+      # Windows may expose TEMP through an 8.3 alias. Storage and Insights
+      # require the actual directory name, including every parent.
+      - name: Use a canonical Windows temporary directory
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          @'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const root = fs.realpathSync.native(process.env.RUNNER_TEMP);
+          const dir = fs.mkdtempSync(path.join(root, 'bb-'));
+          if (fs.realpathSync.native(dir) !== dir) throw new Error('Temporary directory is aliased');
+          fs.appendFileSync(process.env.GITHUB_ENV, 'TEMP=' + dir + '\nTMP=' + dir + '\n');
+          '@ | node -
       - run: npm test
 
   # The floor `engines.node` advertises, checked by something that floor can
